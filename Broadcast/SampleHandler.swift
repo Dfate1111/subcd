@@ -1,0 +1,364 @@
+//
+//  SampleHandler.swift
+//  Broadcast Extension — 接收 ReplayKit 的视频帧与音频帧，做替身特效的五通道检测
+//
+//  Extension 里没有 UI，也不允许起浮窗；它只负责「算」，结果写进 App Group，
+//  由主 App 的画中画窗口负责显示。
+//
+//  五条通道：
+//    视频 → FrameAnalyzer      → whiteRatio / meanDiff / fgRatio / fgShift
+//    音频 → AudioSpikeDetector → (db, bandRatio, spike)
+//  对齐方式：音频帧率（~93Hz）高于视频帧率，不能按帧号对齐，改用「音频 spike 后
+//  50ms 内抵达的视频帧算同一时刻」，见 CDMath.audioCoincidenceWindow。
+//
+//  为什么这么多通道：任何单通道都会在某种场地失效。
+//    白亮  → 雪地/白墙地图整片高亮，失效
+//    帧差  → 镜头推拉、UI 动画同样跳变，误报
+//    前景  → 不依赖颜色，靠背景模型，但对方站着不动时不敏感
+//    位移  → 抓「瞬移到身后」，正是替身的本体行为
+//    音频  → 视觉被特效糊住时唯一还准的通道（需开 audioSoloTrigger）
+//  五条各自出 0..1 的置信度，加权投票，死通道让出权重。
+//
+
+import ReplayKit
+import CoreMedia
+import CoreImage
+import CoreVideo
+import CoreGraphics
+import QuartzCore
+
+// MARK: - 帧分析结果
+
+struct FrameMetrics {
+    var whiteRatio: Double = 0
+    var meanDiff: Double = 0
+    var fgRatio: Double = 0
+    var fgShift: Double = 0
+}
+
+// MARK: - 帧分析器
+
+/// 把任意分辨率的帧渲染到 160×90 的分析画布，然后在 ROI 内统计四路视觉信号：
+///   whiteRatio — 白亮像素占比（替身释放的白烟）
+///   meanDiff   — 与上一帧的平均灰度差（替身是瞬发跳变，稳态高光不算）
+///   fgRatio    — 前景占比（与慢速背景模型的差异能量，与颜色无关）
+///   fgShift    — 前景质心位移（替身 = 人物瞬移到身后，质心必然大跨步）
+final class FrameAnalyzer {
+    private let ciContext = CIContext(options: [.cacheIntermediates: false, .workingColorSpace: NSNull()])
+    private var pool: CVPixelBufferPool?
+
+    private let aw = CDMath.analysisWidth
+    private let ah = CDMath.analysisHeight
+
+    private var prevGray = [UInt8]()
+    private var curGray = [UInt8]()
+    /// 慢速背景模型：每个像素的长期灰度均值
+    private var bgGray = [UInt8]()
+    /// 背景更新的余数累加器。灰度是整数，若只按「差值/48」取整，慢性漂移
+    /// （< 48 的持续偏差）会让背景永远追不上场景，最后整块误判成前景。
+    private var bgRem = [Int16]()
+    private var hasPrev = false
+    private var hasBg = false
+
+    private var prevCx: Double = 0.5
+    private var prevCy: Double = 0.5
+    private var hasCentroid = false
+
+    private func makePool() -> CVPixelBufferPool? {
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey: aw,
+            kCVPixelBufferHeightKey: ah,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
+            kCVPixelBufferCGImageCompatibilityKey: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey: true
+        ]
+        var p: CVPixelBufferPool?
+        let status = CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &p)
+        guard status == kCVReturnSuccess else { return nil }
+        return p
+    }
+
+    func analyze(_ pixelBuffer: CVPixelBuffer, config: CDConfig) -> FrameMetrics {
+        if pool == nil { pool = makePool() }
+        guard let pool else { return FrameMetrics() }
+
+        var out: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out) == kCVReturnSuccess,
+              let dst = out else { return FrameMetrics() }
+
+        // 1) 缩放到分析画布
+        let srcW = Double(CVPixelBufferGetWidth(pixelBuffer))
+        let srcH = Double(CVPixelBufferGetHeight(pixelBuffer))
+        guard srcW > 0, srcH > 0 else { return FrameMetrics() }
+
+        let src = CIImage(cvPixelBuffer: pixelBuffer)
+        let scaled = src.transformed(by: CGAffineTransform(
+            scaleX: Double(aw) / srcW,
+            y: Double(ah) / srcH))
+        ciContext.render(scaled, to: dst)
+
+        // 2) 在 ROI 内统计
+        CVPixelBufferLockBaseAddress(dst, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(dst, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(dst) else { return FrameMetrics() }
+
+        let bpr = CVPixelBufferGetBytesPerRow(dst)
+        let px = base.assumingMemoryBound(to: UInt8.self)
+
+        let roi = config.roi
+        let x0 = max(0, Int(roi.minX * Double(aw)))
+        let x1 = min(aw, max(x0 + 1, Int(roi.maxX * Double(aw))))
+        let y0 = max(0, Int(roi.minY * Double(ah)))
+        let y1 = min(ah, max(y0 + 1, Int(roi.maxY * Double(ah))))
+        guard x1 > x0, y1 > y0 else { return FrameMetrics() }
+
+        let roiW = x1 - x0
+        let roiH = y1 - y0
+        let count = roiW * roiH
+
+        if curGray.count != count { curGray = [UInt8](repeating: 0, count: count) }
+        if prevGray.count != count { prevGray = [UInt8](repeating: 0, count: count) }
+        if bgGray.count != count { bgGray = [UInt8](repeating: 0, count: count) }
+        if bgRem.count != count { bgRem = [Int16](repeating: 0, count: count) }
+
+        let level = config.whiteLevel
+        let fgTh = config.fgPixelThreshold
+
+        var white = 0
+        var diffSum = 0
+        var fgCount = 0
+        var sumX = 0
+        var sumY = 0
+        var idx = 0
+
+        for y in y0..<y1 {
+            let row = px + y * bpr
+            for x in x0..<x1 {
+                let p = row + x * 4          // BGRA
+                let b = Int(p[0])
+                let g = Int(p[1])
+                let r = Int(p[2])
+                let gray = UInt8((r * 299 + g * 587 + b * 114) / 1000)
+                curGray[idx] = gray
+
+                if r >= level && g >= level && b >= level { white += 1 }
+                diffSum += abs(Int(gray) - Int(prevGray[idx]))
+
+                // 前景：与背景模型差超过阈值。首帧没有背景模型，全部记作背景。
+                if hasBg {
+                    let bgv = Int(bgGray[idx])
+                    let d = abs(Int(gray) - bgv)
+                    if d > fgTh {
+                        fgCount += 1
+                        sumX += x - x0
+                        sumY += y - y0
+                    }
+                    // 慢速 EMA（约 1/48 ≈ 0.02）：静止背景缓慢吸收，人物站久了也会被
+                    // 吸收成背景，所以「站着不动」不产生假前景；而瞬移只有 1~2 帧，
+                    // 在吸收之前就已经被捕获。余数累加保证慢性漂移也能跟上。
+                    let acc = Int(bgRem[idx]) + (Int(gray) - bgv)
+                    let step = acc / 48
+                    if step != 0 {
+                        bgGray[idx] = UInt8(clamping: bgv + step)
+                        bgRem[idx] = Int16(acc - step * 48)
+                    } else {
+                        bgRem[idx] = Int16(acc)
+                    }
+                } else {
+                    bgGray[idx] = gray
+                    bgRem[idx] = 0
+                }
+
+                idx += 1
+            }
+        }
+        if !hasBg { hasBg = true }
+
+        // 3) 质心与位移
+        var fgRatio = 0.0
+        var fgShift = 0.0
+        let minFg = max(4, count / 100)   // 少于 1% 像素不算有前景，避免噪声抖动
+        if fgCount >= minFg {
+            fgRatio = Double(fgCount) / Double(max(count, 1))
+            let cx = Double(sumX) / Double(fgCount) / Double(roiW)
+            let cy = Double(sumY) / Double(fgCount) / Double(roiH)
+            if hasCentroid {
+                let dx = cx - prevCx
+                let dy = cy - prevCy
+                fgShift = (dx * dx + dy * dy).squareRoot()
+            }
+            prevCx = cx
+            prevCy = cy
+            hasCentroid = true
+        }
+
+        // 4) 帧差
+        swap(&prevGray, &curGray)
+        let whiteRatio = Double(white) / Double(max(count, 1))
+        let meanDiff: Double
+        if hasPrev {
+            meanDiff = Double(diffSum) / Double(max(count, 1)) / 255.0
+        } else {
+            meanDiff = 0
+            hasPrev = true
+        }
+
+        return FrameMetrics(whiteRatio: whiteRatio,
+                            meanDiff: meanDiff,
+                            fgRatio: fgRatio,
+                            fgShift: fgShift)
+    }
+
+    func resetHistory() {
+        hasPrev = false
+        hasBg = false
+        hasCentroid = false
+        prevCx = 0.5
+        prevCy = 0.5
+        prevGray = [UInt8]()
+        curGray = [UInt8]()
+        bgGray = [UInt8]()
+        bgRem = [Int16]()
+    }
+}
+
+// MARK: - 广播处理
+
+final class SampleHandler: RPBroadcastSampleHandler {
+
+    private let analyzer = FrameAnalyzer()
+    private let audioDetector = AudioSpikeDetector()
+    private var state = SubstituteCDState(config: SharedStore.loadConfig())
+
+    private var lastFrameTime = CACurrentMediaTime()
+    private var lastPublish = CACurrentMediaTime()
+    private var lastWrittenRemaining = -1.0
+
+    /// 最近一次音频 spike 的绝对时间（CACurrentMediaTime 口径）
+    private var lastAudioHitTime: Double = -.greatestFiniteMagnitude
+    /// 最近一次收到任何音频帧的时间，用来判断音频通道是否活着
+    private var lastAudioSampleTime: Double = -.greatestFiniteMagnitude
+    /// 最近一次音频分析结果，用于指标展示
+    private var audioLast = AudioSpikeDetector.Result()
+
+    // MARK: 生命周期
+
+    override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
+        SharedStore.setActive(true)
+        SharedStore.writeRemaining(0)
+        state = SubstituteCDState(config: SharedStore.loadConfig())
+        state.beginWarmup()
+        analyzer.resetHistory()
+        audioDetector.reset()
+        audioLast = AudioSpikeDetector.Result()
+        lastAudioHitTime = -.greatestFiniteMagnitude
+        lastAudioSampleTime = -.greatestFiniteMagnitude
+        lastFrameTime = CACurrentMediaTime()
+        lastPublish = lastFrameTime
+        lastWrittenRemaining = -1
+
+        // 配置由主 App 通过 Darwin 通知下发。没有 App Group 权限时本进程
+        // 的 UserDefaults 与主 App 完全隔离，轮询本地永远读不到用户在 App
+        // 里拖出来的新值——只能靠通知推过来。
+        SharedBus.listen { [weak self] kind, payload in
+            guard let self else { return }
+            switch kind {
+            case "cfg":
+                if let cfg = SharedBus.config(fromBase64: payload) {
+                    self.state.config = cfg
+                    SharedStore.cacheConfig(cfg)
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    override func broadcastPaused() {}
+    override func broadcastResumed() {}
+
+    override func broadcastFinished() {
+        SharedStore.writeRemaining(0)
+        SharedStore.setActive(false)
+    }
+
+    // MARK: 每帧
+
+    override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer,
+                                      with sampleBufferType: RPSampleBufferType) {
+        switch sampleBufferType {
+        case .audioApp:
+            handleAudio(sampleBuffer)
+        case .video:
+            handleVideo(sampleBuffer)
+        default:
+            break
+        }
+    }
+
+    /// 音频通道：只做检测，不改倒计时状态（融合发生在视频帧里）
+    private func handleAudio(_ sampleBuffer: CMSampleBuffer) {
+        // 先记活，再判断是否启用 —— 关掉音频通道时也要能看出「流是活的」
+        lastAudioSampleTime = CACurrentMediaTime()
+        guard state.config.useAudio else { return }
+        let r = audioDetector.feed(sampleBuffer, config: state.config)
+        audioLast = r
+        if r.spike {
+            lastAudioHitTime = CACurrentMediaTime()
+        }
+    }
+
+    /// 视频通道：出指标 → 融合 → 更新倒计时 → 发布
+    private func handleVideo(_ sampleBuffer: CMSampleBuffer) {
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        let now = CACurrentMediaTime()
+        let dt = now - lastFrameTime
+        lastFrameTime = now
+        if dt > 0.001 { state.fps = 1.0 / dt }
+
+        let cfg = state.config
+        let m = analyzer.analyze(pixelBuffer, config: cfg)
+
+        // 音频 spike 是否落在本视频帧的「同一时刻」窗口内
+        let audioRecent = cfg.useAudio
+            && (now - lastAudioHitTime) <= CDMath.audioCoincidenceWindow
+
+        // 音频流 2 秒没来 → 这条通道判死，权重让给视觉四路
+        let audioAlive = cfg.useAudio
+            && (now - lastAudioSampleTime) <= CDMath.audioDeadAfter
+
+        let signals = ChannelSignals(whiteRatio: m.whiteRatio,
+                                     meanDiff: m.meanDiff,
+                                     fgRatio: m.fgRatio,
+                                     fgShift: m.fgShift,
+                                     audioDb: Double(audioLast.db),
+                                     bandRatio: Double(audioLast.bandRatio),
+                                     audioSpike: audioRecent)
+
+        let health = ChannelHealth(audio: audioAlive, video: true)
+        let remaining = state.update(signals, health: health)
+
+        // 5Hz 发布。每条指标都是一次跨进程通知，10Hz 会让 60fps 的采集线程
+        // 平白多出一倍 IPC；数字显示 5Hz 已经够跟手。
+        if now - lastPublish >= 0.2 {
+            lastPublish = now
+            SharedStore.writeMetrics(SharedStore.Metrics(
+                white: m.whiteRatio,
+                diff: m.meanDiff,
+                fgRatio: m.fgRatio,
+                fgShift: m.fgShift,
+                audioDb: Double(audioLast.db),
+                bandRatio: Double(audioLast.bandRatio),
+                audioSpike: audioRecent,
+                score: state.lastScore,
+                reason: state.lastFireReason,
+                audioAlive: audioAlive))
+            if abs(remaining - lastWrittenRemaining) > 0.005 {
+                lastWrittenRemaining = remaining
+                SharedStore.writeRemaining(remaining)
+            }
+        }
+    }
+}
