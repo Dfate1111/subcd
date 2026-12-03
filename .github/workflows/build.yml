@@ -1,0 +1,68 @@
+name: build-ipa
+
+# 源码以 src.zip 形式提交，构建时解压。
+# 这样只需要往仓库里放两个文件，比逐个上传 30 个源文件可靠得多。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack sources
+        run: |
+          set -e
+          unzip -q src.zip -d .
+          ls -la
+          test -f project.yml || { echo "project.yml 没解出来，zip 结构不对"; exit 1; }
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Xcode version
+        run: xcodebuild -version
+
+      - name: Build unsigned
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project SubCD.xcodeproj \
+            -scheme SubCD \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            ENABLE_BITCODE=NO \
+            build
+
+      - name: Package into ipa
+        run: |
+          set -e
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          echo "app: $APP"
+          test -d "$APP" || { echo "没找到 .app"; exit 1; }
+          test -d "$APP/Broadcast.appex" || { echo "扩展没被嵌进去"; exit 1; }
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          cd out && zip -qry SubCD-unsigned.ipa Payload
+          ls -lh SubCD-unsigned.ipa
+          unzip -l SubCD-unsigned.ipa | head -20
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SubCD-ipa
+          path: out/SubCD-unsigned.ipa
+          retention-days: 30
