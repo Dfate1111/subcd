@@ -1,0 +1,440 @@
+//
+//  SubCDApp.swift
+//  App — 主界面：启动录屏广播、开关画中画、校准五通道融合参数
+//
+
+import SwiftUI
+import Combine
+import ReplayKit
+
+@main
+struct SubCDApp: App {
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+        }
+    }
+}
+
+// MARK: - 启动系统广播的按钮
+
+/// RPSystemBroadcastPickerView 是唯一能弹「开始直播」系统面板的公开控件。
+/// 点它 → 选 「SubCD Broadcast」→ 点「开始直播」，游戏的屏幕帧就流进 Extension。
+struct BroadcastPicker: UIViewRepresentable {
+
+    let extensionID: String
+
+    func makeUIView(context: Context) -> RPSystemBroadcastPickerView {
+        let view = RPSystemBroadcastPickerView(
+            frame: CGRect(x: 0, y: 0, width: 64, height: 64))
+        view.preferredExtension = extensionID
+        view.showsMicrophoneButton = false
+        view.tintColor = .systemPink
+        view.backgroundColor = .clear
+        return view
+    }
+
+    func updateUIView(_ uiView: RPSystemBroadcastPickerView, context: Context) {}
+}
+
+// MARK: - 主界面
+
+/// Darwin 通知 → SwiftUI 可观察状态。
+/// 扩展每次推倒计时/指标，这里就 objectWillChange，body 自动重算。
+final class BusBridge: ObservableObject {
+    @Published var remaining: Double = 0
+    @Published var metrics = SharedStore.Metrics()
+    @Published var active = false
+
+    init() {
+        SharedBus.listen { [weak self] kind, payload in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch kind {
+                case "remain":
+                    self.remaining = Double(payload) ?? 0
+                case "metrics":
+                    if let m = SharedBus.metrics(fromPayload: payload) {
+                        self.metrics = m
+                    }
+                case "active":
+                    self.active = payload == "1"
+                case "cfg":
+                    // 扩展不会下发配置，忽略
+                    break
+                default:
+                    break
+                }
+            }
+        }
+    }
+
+    /// 主动拉一次共享缓存。
+    /// 只在 App Group 真正可用时才读——没有 group 权限时对方写的东西本进程
+    /// 根本看不见，本地 UserDefaults 里那份是空的，读它只会把推送来的真值
+    /// 覆盖成 0，读数每半秒闪一次。
+    func pull() {
+        guard SharedStore.groupAvailable else { return }
+        remaining = SharedStore.readRemaining()
+        metrics = SharedStore.readMetrics()
+        active = SharedStore.isActive()
+    }
+}
+
+struct ContentView: View {
+
+    @StateObject private var pip = PiPHost()
+
+    @State private var config = SharedStore.loadConfig()
+    @StateObject private var bus = BusBridge()
+
+    /// 三个读数都从 bus 取。bus 是 @StateObject，Darwin 推送一到就
+    /// objectWillChange，body 自动重算——不需要再拿 @State 存副本，
+    /// 存副本反而会慢半拍、还可能显示上一次的旧值。
+    private var remaining: Double { bus.remaining }
+    private var metrics: SharedStore.Metrics { bus.metrics }
+    private var broadcastOn: Bool { bus.active }
+
+    @State private var showVisual = false
+    @State private var showFusion = false
+    @State private var showAudio = false
+
+    private var extensionID: String {
+        (Bundle.main.bundleIdentifier ?? "com.example.SubCD") + ".Broadcast"
+    }
+
+    /// 兜底轮询：Darwin 通知在极少数情况下会丢（进程被挂起、通知中心抖动），
+    /// 0.5Hz 重读一次把状态拉回来，不至于一直卡在旧读数上。
+    private let ticker = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        NavigationStack {
+            Form {
+
+                // ── 内联预览：PiP 的起点，必须真实可见一帧 ──
+                Section {
+                    ZStack {
+                        PiPLayerView(pip: pip)
+                            .frame(height: 110)
+                        VStack(spacing: 2) {
+                            Text(remaining > 0.001
+                                 ? String(format: "%.1fs", remaining)
+                                 : "READY")
+                                .font(.system(size: 40, weight: .heavy, design: .monospaced))
+                                .foregroundStyle(remaining > 0.001 ? .red : .green)
+                            Text(broadcastOn ? "采集运行中" : "未开始采集")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("预览")
+                }
+
+                // ── 第一步：屏幕采集 ──
+                Section {
+                    HStack(spacing: 14) {
+                        BroadcastPicker(extensionID: extensionID)
+                            .frame(width: 64, height: 64)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("点左侧圆形按钮").font(.subheadline.weight(.semibold))
+                            Text("弹出面板后选择「SubCD Broadcast」→ 点「开始直播」")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("1 · 启动屏幕采集")
+                }
+
+                // ── 第二步：画中画 ──
+                Section {
+                    Button {
+                        pip.active ? pip.stopPiP() : pip.startPiP()
+                    } label: {
+                        Label(pip.active ? "关闭画中画" : "启动画中画",
+                              systemImage: pip.active ? "pip.exit" : "pip.enter")
+                    }
+                    if let err = pip.lastError {
+                        Text(err).font(.caption).foregroundStyle(.orange)
+                    }
+                } header: {
+                    Text("2 · 悬浮倒计时")
+                } footer: {
+                    Text("画中画启动后直接切回游戏，倒计时会浮在游戏画面上。系统限制最多只有一个 PiP 窗口。")
+                        .font(.caption2)
+                }
+
+                // ── 第三步：基础校准 ──
+                Section {
+                    HStack {
+                        Text("替身 CD")
+                        Spacer()
+                        Text(String(format: "%.1f s", config.cdSeconds))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: $config.cdSeconds, in: 8...30, step: 0.5)
+                        .onChange(of: config.cdSeconds) { _, v in
+                            SharedStore.saveConfig(config)
+                            pip.setCD(v)
+                        }
+
+                    Stepper("确认帧数：\(config.framesToTrigger)",
+                            value: Binding(
+                                get: { config.framesToTrigger },
+                                set: { config.framesToTrigger = $0; save() }),
+                            in: 1...6)
+
+                    Stepper("锁定：\(String(format: "%.1f", config.lockSeconds)) s",
+                            value: Binding(
+                                get: { config.lockSeconds },
+                                set: { config.lockSeconds = $0; save() }),
+                            in: 0.2...3.0, step: 0.2)
+
+                    Button("恢复默认", role: .destructive) {
+                        config = CDConfig()
+                        save()
+                        pip.setCD(config.cdSeconds)
+                    }
+                } header: {
+                    Text("3 · 基础校准")
+                } footer: {
+                    Text("替身 CD 用秒表实测：自己放替身，从按下到可再按下计时。带 CD 缩减的秘卷按实测值填。")
+                        .font(.caption2)
+                }
+
+                // ── 视觉四路 ──
+                Section {
+                    DisclosureGroup("视觉阈值", isExpanded: $showVisual) {
+                        sliderRow("白亮阈值", value: Binding(
+                            get: { Double(config.whiteLevel) },
+                            set: { config.whiteLevel = Int($0); save() }),
+                            range: 150...250, step: 5, fmt: "%.0f")
+
+                        sliderRow("白亮占比下限", value: Binding(
+                            get: { config.whiteRatioMin },
+                            set: { config.whiteRatioMin = $0; save() }),
+                            range: 0.01...0.25, step: 0.005, fmt: "%.3f")
+
+                        sliderRow("帧差下限", value: Binding(
+                            get: { config.meanDiffMin },
+                            set: { config.meanDiffMin = $0; save() }),
+                            range: 0.005...0.20, step: 0.005, fmt: "%.3f")
+
+                        sliderRow("前景判定灰度差", value: Binding(
+                            get: { Double(config.fgPixelThreshold) },
+                            set: { config.fgPixelThreshold = Int($0); save() }),
+                            range: 8...60, step: 1, fmt: "%.0f")
+
+                        sliderRow("前景占比下限", value: Binding(
+                            get: { config.fgRatioMin },
+                            set: { config.fgRatioMin = $0; save() }),
+                            range: 0.02...0.60, step: 0.01, fmt: "%.2f")
+
+                        sliderRow("质心位移下限", value: Binding(
+                            get: { config.fgShiftMin },
+                            set: { config.fgShiftMin = $0; save() }),
+                            range: 0.05...0.80, step: 0.01, fmt: "%.2f")
+
+                        roiEditor
+                    }
+                } header: {
+                    Text("4 · 视觉通道")
+                } footer: {
+                    Text("四个下限都设成「刚好满分」：达到下限给 1.0 分，半门槛开始给分。白亮判特效、帧差判突变、前景判运动、位移判瞬移。")
+                        .font(.caption2)
+                }
+
+                // ── 融合权重 ──
+                Section {
+                    DisclosureGroup("通道权重", isExpanded: $showFusion) {
+                        sliderRow("白亮权重", value: Binding(
+                            get: { config.wWhite }, set: { config.wWhite = $0; save() }),
+                            range: 0...2, step: 0.1, fmt: "%.1f")
+                        sliderRow("帧差权重", value: Binding(
+                            get: { config.wDiff }, set: { config.wDiff = $0; save() }),
+                            range: 0...2, step: 0.1, fmt: "%.1f")
+                        sliderRow("前景权重", value: Binding(
+                            get: { config.wFg }, set: { config.wFg = $0; save() }),
+                            range: 0...2, step: 0.1, fmt: "%.1f")
+                        sliderRow("位移权重", value: Binding(
+                            get: { config.wShift }, set: { config.wShift = $0; save() }),
+                            range: 0...2, step: 0.1, fmt: "%.1f")
+                        sliderRow("音频权重", value: Binding(
+                            get: { config.wAudio }, set: { config.wAudio = $0; save() }),
+                            range: 0...2, step: 0.1, fmt: "%.1f")
+
+                        Divider()
+
+                        sliderRow("触发分数门槛", value: Binding(
+                            get: { config.fireLevel }, set: { config.fireLevel = $0; save() }),
+                            range: 0.5...5.0, step: 0.1, fmt: "%.1f")
+                        sliderRow("单帧即触发门槛", value: Binding(
+                            get: { config.instantLevel }, set: { config.instantLevel = $0; save() }),
+                            range: 1.0...5.0, step: 0.1, fmt: "%.1f")
+                        sliderRow("音频单独触发门槛", value: Binding(
+                            get: { config.audioSoloLevel }, set: { config.audioSoloLevel = $0; save() }),
+                            range: 0.5...3.0, step: 0.1, fmt: "%.1f")
+                    }
+                } header: {
+                    Text("5 · 融合")
+                } footer: {
+                    Text("总分 = Σ(权重 × 通道置信度)，权重缺口由活通道按比例补回，所以音频断了不影响视觉。门槛 2.0 ≈ 两条通道满分。")
+                        .font(.caption2)
+                }
+
+                // ── 音频通道 ──
+                Section {
+                    DisclosureGroup("音频", isExpanded: $showAudio) {
+                        Toggle("启用音频通道", isOn: Binding(
+                            get: { config.useAudio },
+                            set: { config.useAudio = $0; save() }))
+
+                        sliderRow("突增下限（dB）", value: Binding(
+                            get: { config.audioSpikeDb },
+                            set: { config.audioSpikeDb = $0; save() }),
+                            range: 4...20, step: 0.5, fmt: "%.1f")
+
+                        sliderRow("绝对响度下限（dBFS）", value: Binding(
+                            get: { config.audioFloorDb },
+                            set: { config.audioFloorDb = $0; save() }),
+                            range: (-60.0)...(-20.0), step: 1, fmt: "%.0f")
+
+                        sliderRow("中高频占比下限", value: Binding(
+                            get: { config.audioBandRatioMin },
+                            set: { config.audioBandRatioMin = $0; save() }),
+                            range: 0.10...0.80, step: 0.01, fmt: "%.2f")
+
+                        Toggle("音频可单独触发", isOn: Binding(
+                            get: { config.audioSoloTrigger },
+                            set: { config.audioSoloTrigger = $0; save() }))
+                    }
+                } header: {
+                    Text("6 · 音频通道")
+                } footer: {
+                    Text("音频走 ReplayKit 的 .audioApp，不需要麦克风权限。单独触发适合雪地/白屏这类视觉失效的场地，代价是别人放大招也会计时。")
+                        .font(.caption2)
+                }
+
+                // ── 实时指标（调参时看这里） ──
+                Section {
+                    metricRow("白亮占比", value: String(format: "%.4f", metrics.white),
+                              hot: metrics.white >= config.whiteRatioMin)
+                    metricRow("帧差", value: String(format: "%.4f", metrics.diff),
+                              hot: metrics.diff >= config.meanDiffMin)
+                    metricRow("前景占比", value: String(format: "%.3f", metrics.fgRatio),
+                              hot: metrics.fgRatio >= config.fgRatioMin)
+                    metricRow("质心位移", value: String(format: "%.3f", metrics.fgShift),
+                              hot: metrics.fgShift >= config.fgShiftMin)
+
+                    metricRow("综合分数",
+                              value: String(format: "%.2f / %.1f", metrics.score, config.fireLevel),
+                              hot: metrics.score >= config.fireLevel)
+
+                    metricRow("剩余", value: remaining > 0.001
+                              ? String(format: "%.2f s", remaining) : "READY",
+                              hot: remaining <= 0.001)
+
+                    if config.useAudio {
+                        metricRow("音频响度", value: String(format: "%.1f dB", metrics.audioDb),
+                                  hot: metrics.audioSpike)
+                        metricRow("中高频占比", value: String(format: "%.2f", metrics.bandRatio),
+                                  hot: metrics.audioSpike)
+                        metricRow("音频瞬态", value: metrics.audioSpike ? "命中" : "—",
+                                  hot: metrics.audioSpike)
+                        metricRow("音频通道", value: metrics.audioAlive ? "在线" : "无数据",
+                                  hot: !metrics.audioAlive)
+                    }
+
+                    if !metrics.reason.isEmpty {
+                        metricRow("上次触发", value: channelName(metrics.reason), hot: true)
+                    }
+                } header: {
+                    Text("实时")
+                } footer: {
+                    Text("五路变红的越多越可信。综合分数过门槛且持续 N 帧就开表；过了「单帧即触发」门槛当帧就开表。音频通道显示「无数据」说明这条通道没在跑，权重已自动让给视觉。")
+                        .font(.caption2)
+                }
+            }
+            .navigationTitle("替身 CD")
+            .onAppear {
+                pip.setCD(config.cdSeconds)
+                // App 启动/回到前台时主动推一次配置：扩展可能已经跑起来了，
+                // 不推的话它手里还是上一次（甚至默认）的参数。
+                SharedBus.postConfig(config)
+                bus.pull()
+            }
+            .onReceive(ticker) { _ in
+                bus.pull()
+            }
+        }
+    }
+
+    // MARK: 写入
+
+    /// reason 在扩展里只记 ASCII 代号（要跨进程塞进通知名），这里翻成中文。
+    /// 前缀 "!" 表示走的是「单帧即触发」路径，没有等帧数确认。
+    private func channelName(_ code: String) -> String {
+        let instant = code.hasPrefix("!")
+        let body = instant ? String(code.dropFirst()) : code
+        let names = ["W": "白亮", "D": "帧差", "F": "前景", "S": "位移", "A": "音频"]
+        let n = names[body] ?? body
+        return instant ? "\(n)（即时）" : n
+    }
+
+    private func save() {
+        SharedStore.saveConfig(config)
+    }
+
+    // MARK: 小组件
+
+    private func sliderRow(_ title: String,
+                           value: Binding<Double>,
+                           range: ClosedRange<Double>,
+                           step: Double,
+                           fmt: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(title).font(.subheadline)
+                Spacer()
+                Text(String(format: fmt, value.wrappedValue))
+                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            }
+            Slider(value: value, in: range, step: step)
+        }
+    }
+
+    private func metricRow(_ title: String, value: String, hot: Bool) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Text(value)
+                .monospacedDigit()
+                .foregroundStyle(hot ? .red : .secondary)
+        }
+    }
+
+    // ROI 用归一化坐标调：0 = 左/上边缘，1 = 右/下边缘
+    private var roiEditor: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("检测区域 ROI（归一化）").font(.subheadline.weight(.semibold))
+            sliderRow("X 起点", value: Binding(
+                get: { config.roiX },
+                set: { config.roiX = min($0, 0.8); save() }),
+                range: 0...0.8, step: 0.01, fmt: "%.2f")
+            sliderRow("Y 起点", value: Binding(
+                get: { config.roiY },
+                set: { config.roiY = min($0, 0.8); save() }),
+                range: 0...0.8, step: 0.01, fmt: "%.2f")
+            sliderRow("宽度", value: Binding(
+                get: { config.roiW },
+                set: { config.roiW = max(0.05, min($0, 1 - config.roiX)); save() }),
+                range: 0.05...1.0, step: 0.01, fmt: "%.2f")
+            sliderRow("高度", value: Binding(
+                get: { config.roiH },
+                set: { config.roiH = max(0.05, min($0, 1 - config.roiY)); save() }),
+                range: 0.05...1.0, step: 0.01, fmt: "%.2f")
+        }
+    }
+}
