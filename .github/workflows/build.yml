@@ -1,8 +1,6 @@
 name: build-ipa
 
-# 源码以 src.zip 形式提交，构建时解压。
-# 这样只需要往仓库里放两个文件，比逐个上传 30 个源文件可靠得多。
-
+# 婧愮爜浠?src.zip 褰㈠紡鎻愪氦锛屾瀯寤烘椂瑙ｅ帇銆?# 杩欐牱鍙渶瑕佸線浠撳簱閲屾斁涓や釜鏂囦欢锛屾瘮閫愪釜涓婁紶 30 涓簮鏂囦欢鍙潬寰楀銆?
 on:
   workflow_dispatch:
   push:
@@ -10,7 +8,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 25
 
     steps:
@@ -21,7 +19,7 @@ jobs:
           set -e
           unzip -q src.zip -d .
           ls -la
-          test -f project.yml || { echo "project.yml 没解出来，zip 结构不对"; exit 1; }
+          test -f project.yml || { echo "project.yml 娌¤В鍑烘潵锛寊ip 缁撴瀯涓嶅"; exit 1; }
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -53,8 +51,8 @@ jobs:
           set -e
           APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
           echo "app: $APP"
-          test -d "$APP" || { echo "没找到 .app"; exit 1; }
-          test -d "$APP/Broadcast.appex" || { echo "扩展没被嵌进去"; exit 1; }
+          test -d "$APP" || { echo "娌℃壘鍒?.app"; exit 1; }
+          test -d "$APP/Broadcast.appex" || { echo "鎵╁睍娌¤宓岃繘鍘?; exit 1; }
           mkdir -p out/Payload
           cp -R "$APP" out/Payload/
           cd out && zip -qry SubCD-unsigned.ipa Payload
