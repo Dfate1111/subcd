@@ -1,0 +1,96 @@
+name: SubCD
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    CODE_SIGN_STYLE: Automatic
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+
+targets:
+  SubCD:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.SubCD
+        PRODUCT_NAME: SubCD
+    # 注意：这里故意不挂 entitlements。
+    # 免费 Apple ID（Personal Team）不授予 App Groups capability，挂了
+    # com.apple.security.application-groups 的 target 签名会直接报错，
+    # 连装都装不上。跨进程通信已改由 SharedBus 的 Darwin 通知承担，
+    # 不需要任何 entitlement。
+    # 有付费账号（$99/年）想开 App Group 的话，把下面这块加回来
+    # 并同时加到 Broadcast target：
+    #   entitlements:
+    #     path: App/SubCD.entitlements
+    #     properties:
+    #       com.apple.security.application-groups:
+    #         - group.com.example.subcd
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: 替身CD
+        UIBackgroundModes:
+          - audio
+        NSMicrophoneUsageDescription: 录屏广播需要麦克风权限，以便把游戏声音一起采集。
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UIStatusBarHidden: true
+        UIViewControllerBasedStatusBarAppearance: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    dependencies:
+      - target: Broadcast
+
+  Broadcast:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Broadcast
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.SubCD.Broadcast
+        PRODUCT_NAME: Broadcast
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+    # 同上：扩展也不挂 entitlements。
+    info:
+      path: Broadcast/Info.plist
+      properties:
+        CFBundleDisplayName: SubCD Broadcast
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.broadcast-services-upload
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).SampleHandler"
+          RPBroadcastProcessMode: RPBroadcastProcessModeSampleBuffer
+
+# 显式声明 scheme：命令行 xcodebuild 和 GitHub Actions 都靠它，
+# XcodeGen 的隐式 scheme 在不同版本上行为不一致。
+schemes:
+  SubCD:
+    build:
+      targets:
+        SubCD: all
+    run:
+      config: Debug
+    archive:
+      config: Release
