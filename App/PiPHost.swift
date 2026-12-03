@@ -1,0 +1,313 @@
+//
+//  PiPHost.swift
+//  App — 画中画宿主 + 倒计时帧渲染
+//
+//  iOS 不允许第三方 App 在其他 App 上层画浮窗，PiP（画中画）是唯一能跨 App
+//  常驻的视频层。做法：把倒计时画成 CVPixelBuffer，经 CMSampleBuffer 塞进
+//  AVSampleBufferDisplayLayer，再让 AVPictureInPictureController 接管这一层。
+//
+
+import Foundation
+import SwiftUI
+import AVKit
+import AVFoundation
+import UIKit
+import CoreVideo
+import CoreMedia
+
+// MARK: - 帧渲染器
+
+/// 把「剩余秒数」画成 320×180 的 BGRA 帧。PiP 要求持续供帧（约 5 秒无帧会被系统回收），
+/// 所以即使 CD 为 0 也以 10fps 推静态帧。
+final class PiPFrameRenderer {
+
+    private let w = 320
+    private let h = 180
+    private var pool: CVPixelBufferPool?
+    private var format: CMFormatDescription?
+    private var pts = CMTime(value: 0, timescale: 600)
+
+    init() {
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey: w,
+            kCVPixelBufferHeightKey: h,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
+            kCVPixelBufferCGImageCompatibilityKey: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey: true
+        ]
+        var p: CVPixelBufferPool?
+        CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &p)
+        pool = p
+    }
+
+    func enqueue(into layer: AVSampleBufferDisplayLayer, remaining: Double, cdSeconds: Double) {
+        guard let pool else { return }
+
+        var pbOut: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pbOut) == kCVReturnSuccess,
+              let pb = pbOut else { return }
+
+        draw(into: pb, remaining: remaining, cdSeconds: cdSeconds)
+
+        if format == nil {
+            var f: CMFormatDescription?
+            CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil,
+                                                        imageBuffer: pb,
+                                                        formatDescriptionOut: &f)
+            format = f
+        }
+        guard let format else { return }
+
+        pts = CMTimeAdd(pts, CMTime(value: 6, timescale: 600))   // 10fps
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 6, timescale: 600),
+            presentationTimeStamp: pts,
+            decodeTimeStamp: .invalid)
+
+        var sbOut: CMSampleBuffer?
+        let st = CMSampleBufferCreateReadyWithImageBuffer(allocator: nil,
+                                                         imageBuffer: pb,
+                                                         formatDescription: format,
+                                                         sampleTiming: &timing,
+                                                         sampleBufferOut: &sbOut)
+        guard st == noErr, let sb = sbOut else { return }
+
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0 {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(dict,
+                                 Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        }
+
+        if layer.status == .failed { layer.flush() }
+        layer.enqueue(sb)
+    }
+
+    private func draw(into pb: CVPixelBuffer, remaining: Double, cdSeconds: Double) {
+        CVPixelBufferLockBaseAddress(pb, [])
+        defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return }
+        let bpr = CVPixelBufferGetBytesPerRow(pb)
+
+        guard let ctx = CGContext(data: base,
+                                 width: w,
+                                 height: h,
+                                 bitsPerComponent: 8,
+                                 bytesPerRow: bpr,
+                                 space: CGColorSpaceCreateDeviceRGB(),
+                                 bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
+                                        | CGBitmapInfo.byteOrder32Little.rawValue) else { return }
+
+        // UIKit 坐标系（原点左上）
+        ctx.translateBy(x: 0, y: CGFloat(h))
+        ctx.scaleBy(x: 1, y: -1)
+
+        let ready = remaining <= 0.001
+        let accent = ready ? UIColor.systemGreen : UIColor.systemRed
+
+        // 背景
+        ctx.setFillColor(UIColor.black.withAlphaComponent(0.78).cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+
+        // 进度弧：剩余比例
+        let ratio = cdSeconds > 0 ? max(0, min(1, remaining / cdSeconds)) : 0
+        let cx = Double(w) / 2
+        let cy = Double(h) / 2
+        let radius = 62.0
+
+        ctx.setLineWidth(10)
+        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.15).cgColor)
+        ctx.addArc(center: CGPoint(x: cx, y: cy), radius: radius,
+                   startAngle: 0, endAngle: .pi * 2, clockwise: false)
+        ctx.strokePath()
+
+        if !ready {
+            ctx.setStrokeColor(accent.cgColor)
+            ctx.addArc(center: CGPoint(x: cx, y: cy), radius: radius,
+                       startAngle: -.pi / 2,
+                       endAngle: -.pi / 2 + .pi * 2 * ratio,
+                       clockwise: false)
+            ctx.strokePath()
+        }
+
+        // 文字
+        UIGraphicsPushContext(ctx)
+        let text = ready ? "READY" : String(format: "%.1f", remaining)
+        let fontSize: CGFloat = ready ? 44 : 66
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .heavy),
+            .foregroundColor: accent
+        ]
+        let str = NSAttributedString(string: text, attributes: attrs)
+        let size = str.size()
+        str.draw(at: CGPoint(x: (CGFloat(w) - size.width) / 2,
+                             y: (CGFloat(h) - size.height) / 2))
+        UIGraphicsPopContext()
+    }
+}
+
+// MARK: - 画中画宿主
+
+final class PiPHost: NSObject, ObservableObject {
+
+    @Published var active = false
+    @Published var lastError: String?
+
+    private let displayLayer = AVSampleBufferDisplayLayer()
+    private let renderer = PiPFrameRenderer()
+    private var pipController: AVPictureInPictureController?
+    private var ticker: Timer?
+
+    private var currentRemaining: Double = 0
+    private var cdSeconds: Double = CDMath.defaultCD
+    private var attached = false
+
+    // MARK: 装配
+
+    /// 把内联的 displayLayer 贴到某个宿主视图上（PiP 需要有一个 inline 起点）。
+    func attach(to view: UIView) {
+        guard !attached else { return }
+        attached = true
+
+        displayLayer.frame = CGRect(x: 16, y: 16, width: 160, height: 90)
+        displayLayer.videoGravity = .resizeAspect
+        displayLayer.backgroundColor = UIColor.black.cgColor
+        view.layer.addSublayer(displayLayer)
+
+        let source = AVPictureInPictureController.ContentSource(
+            sampleBufferDisplayLayer: displayLayer,
+            playbackDelegate: self)
+
+        let controller = AVPictureInPictureController(contentSource: source)
+        controller.delegate = self
+        controller.canStartPictureInPictureAutomaticallyFromInline = true
+        pipController = controller
+
+        renderer.enqueue(into: displayLayer, remaining: 0, cdSeconds: cdSeconds)
+
+        // 10fps 持续供帧，顺便刷新数据
+        ticker?.invalidate()
+        ticker = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.currentRemaining = SharedStore.readRemaining()
+            self.renderer.enqueue(into: self.displayLayer,
+                                  remaining: self.currentRemaining,
+                                  cdSeconds: self.cdSeconds)
+        }
+        RunLoop.main.add(ticker!, forMode: .common)
+    }
+
+    func setCD(_ seconds: Double) {
+        cdSeconds = max(1, seconds)
+    }
+
+    // MARK: 控制
+
+    func startPiP() {
+        // PiP 起播需要 active 的 playback session，否则 startPictureInPicture 会失败
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
+            try session.setActive(true)
+        } catch {
+            lastError = "音频会话启动失败：\(error.localizedDescription)"
+        }
+
+        guard let pipController else {
+            lastError = "PiP 控制器未初始化，先 attach 到视图"
+            return
+        }
+        if pipController.isPictureInPicturePossible {
+            pipController.startPictureInPicture()
+        } else {
+            lastError = "当前不可启动画中画，先让内联画面出现一帧再试"
+        }
+    }
+
+    func stopPiP() {
+        pipController?.stopPictureInPicture()
+    }
+}
+
+// MARK: - PiP Delegate
+
+extension PiPHost: AVPictureInPictureControllerDelegate {
+
+    func pictureInPictureControllerDidStartPictureInPicture(_ c: AVPictureInPictureController) {
+        DispatchQueue.main.async { self.active = true }
+    }
+
+    func pictureInPictureControllerDidStopPictureInPicture(_ c: AVPictureInPictureController) {
+        DispatchQueue.main.async { self.active = false }
+    }
+
+    func pictureInPictureController(_ c: AVPictureInPictureController,
+                                    failedToStartPictureInPictureWithError error: Error) {
+        DispatchQueue.main.async { self.lastError = error.localizedDescription }
+    }
+
+    func pictureInPictureController(_ c: AVPictureInPictureController,
+                                    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler
+                                    completionHandler: @escaping (Bool) -> Void) {
+        completionHandler(true)
+    }
+}
+
+// MARK: - SampleBuffer Playback Delegate
+
+extension PiPHost: AVPictureInPictureSampleBufferPlaybackDelegate {
+
+    func pictureInPictureController(_ c: AVPictureInPictureController, setPlaying playing: Bool) {
+        // 不需要真实播放状态
+    }
+
+    /// 返回无限时长，让 PiP 不显示进度条和快进按钮
+    func pictureInPictureControllerTimeRangeForPlayback(_ c: AVPictureInPictureController) -> CMTimeRange {
+        CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
+    }
+
+    func pictureInPictureControllerIsPlaybackPaused(_ c: AVPictureInPictureController) -> Bool {
+        false
+    }
+
+    func pictureInPictureController(_ c: AVPictureInPictureController,
+                                    didTransitionToRenderSize newSize: CMVideoDimensions) {
+        // 可在此按新尺寸重排绘制，当前固定 320×180 已足够
+    }
+
+    func pictureInPictureController(_ c: AVPictureInPictureController,
+                                    skipByInterval skipInterval: CMTime,
+                                    completion completionHandler: @escaping () -> Void) {
+        completionHandler()
+    }
+}
+
+// MARK: - 把 displayLayer 塞进 SwiftUI
+
+/// 一个承载 AVSampleBufferDisplayLayer 的 UIView，SwiftUI 里当背景板用。
+struct PiPLayerView: UIViewRepresentable {
+
+    final class HostView: UIView {
+        var onReady: ((UIView) -> Void)?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil { onReady?(self) }
+        }
+    }
+
+    let pip: PiPHost
+
+    func makeUIView(context: Context) -> HostView {
+        let v = HostView()
+        v.backgroundColor = .clear
+        v.onReady = { [weak pip] host in
+            pip?.attach(to: host)
+        }
+        return v
+    }
+
+    func updateUIView(_ uiView: HostView, context: Context) {}
+}
