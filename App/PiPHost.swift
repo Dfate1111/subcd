@@ -44,6 +44,8 @@ final class PiPFrameRenderer {
                  cdSeconds: Double,
                  connected: Bool = true,
                  points: Int = -1,
+                 chakra: Int = -1,
+                 chakraMax: Int = 4,
                  tick: Int = 0,
                  debug: String = "") {
         var pbOut: CVPixelBuffer?
@@ -52,7 +54,8 @@ final class PiPFrameRenderer {
                                   pbAttrs, &pbOut) == kCVReturnSuccess,
               let pb = pbOut else { return }
 
-        draw(into: pb, remaining: remaining, cdSeconds: cdSeconds, connected: connected, points: points, tick: tick, debug: debug)
+        draw(into: pb, remaining: remaining, cdSeconds: cdSeconds, connected: connected,
+             points: points, chakra: chakra, chakraMax: chakraMax, tick: tick, debug: debug)
 
         if format == nil {
             var f: CMFormatDescription?
@@ -98,7 +101,8 @@ final class PiPFrameRenderer {
     }()
 
     private func draw(into pb: CVPixelBuffer, remaining: Double, cdSeconds: Double,
-                      connected: Bool, points: Int, tick: Int, debug: String) {
+                      connected: Bool, points: Int, chakra: Int, chakraMax: Int,
+                      tick: Int, debug: String) {
         CVPixelBufferLockBaseAddress(pb, [])
         defer { CVPixelBufferUnlockBaseAddress(pb, []) }
 
@@ -148,6 +152,27 @@ final class PiPFrameRenderer {
 
         // 文字
         UIGraphicsPushContext(ctx)
+
+        // 顶部常驻：对手还剩几个奥义点。这是判断「他还能不能替身」的直接依据，
+        // 游戏里不可能一边打一边去数对面的小菱形，所以让它一直挂在最上面。
+        if connected {
+            let shown = chakra >= 0 ? "\(chakra)" : "–"
+            let head = NSMutableAttributedString(
+                string: "奥义 ",
+                attributes: [.font: UIFont.systemFont(ofSize: 17, weight: .medium),
+                             .foregroundColor: UIColor.white.withAlphaComponent(0.55)])
+            head.append(NSAttributedString(
+                string: shown,
+                attributes: [.font: UIFont.monospacedDigitSystemFont(ofSize: 30, weight: .heavy),
+                             .foregroundColor: chakra > 0 ? UIColor.white : UIColor.systemOrange]))
+            head.append(NSAttributedString(
+                string: "/\(chakraMax)",
+                attributes: [.font: UIFont.monospacedDigitSystemFont(ofSize: 17, weight: .semibold),
+                             .foregroundColor: UIColor.white.withAlphaComponent(0.45)]))
+            let hs = head.size()
+            head.draw(at: CGPoint(x: (CGFloat(w) - hs.width) / 2, y: 7))
+        }
+
         let text: String
         let fontSize: CGFloat
         let textColor: UIColor
@@ -231,6 +256,9 @@ final class PiPHost: NSObject, ObservableObject {
     private var pushCount = 0
     /// 对手那排的读数，PiP 里直接显示，用来判断检测到底在不在跑
     private var points: Int = -1
+    /// 对手奥义点剩余数，常驻在画面上沿
+    private var chakra: Int = -1
+    private var chakraMax: Int = 4
     /// 倒计时锚点：收到一次「还剩 N 秒」就记下时刻，之后本地按时间自己走。
     /// 不靠 10fps 的推送喂数值——推送 5Hz 而画面 10fps，直接显示会把倒计时
     /// 跳成一格一格的；而且主 App 在后台时推送频率会被压，锚点法更稳。
@@ -299,6 +327,8 @@ final class PiPHost: NSObject, ObservableObject {
                                   cdSeconds: self.cdSeconds,
                                   connected: self.connected,
                                   points: self.points,
+                                  chakra: self.chakra,
+                                  chakraMax: self.chakraMax,
                                   tick: self.sentFrames,
                                   debug: dbg)
         }
@@ -327,6 +357,12 @@ final class PiPHost: NSObject, ObservableObject {
     /// 实时融合分数，未触发时显示在 READY 下面。
     func setPoints(_ v: Int) {
         points = v
+    }
+
+    /// 对手那排还剩几个奥义点，常驻显示在画面顶部。
+    func setChakra(_ v: Int, max maximum: Int) {
+        chakra = v
+        chakraMax = Swift.max(1, maximum)
     }
 
     func setCD(_ seconds: Double) {
