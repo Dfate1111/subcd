@@ -585,12 +585,18 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         let health = ChannelHealth(audio: audioAlive, video: true)
         let chakra = ChakraScanner.points(pixelBuffer, config: cfg)
+        let before = state.triggerCount
         let templateHit = cfg.useTemplate
             && (now - lastTemplateHit) <= 0.25
         let remaining = state.update(signals,
                                      health: health,
                                      chakra: chakra,
                                      templateHit: templateHit)
+
+        // 只要判定成一次替身，就让音频那边回看这一段——自动学习不用用户动手
+        if state.triggerCount > before {
+            matcher.markEvent()
+        }
 
         // 5Hz 发布。每条指标都是一次跨进程通知，10Hz 会让 60fps 的采集线程
         // 平白多出一倍 IPC；数字显示 5Hz 已经够跟手。
