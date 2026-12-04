@@ -414,6 +414,22 @@ struct ContentView: View {
                     save()
                 }
                 .foregroundColor(.blue)
+
+                Picker("画面方向", selection: Binding(
+                    get: { config.screenRotation },
+                    set: { config.screenRotation = $0; save() })) {
+                    Text("顺 90°").tag(90)
+                    Text("逆 90°").tag(270)
+                    Text("不旋转").tag(0)
+                    Text("180°").tag(180)
+                }
+                .pickerStyle(.segmented)
+
+                Text(config.screenRotation == 90
+                     ? "采集缓冲是竖的，游戏画面在里面转了 90°。读数不对就换「逆 90°」试。"
+                     : "读数不对就在四个方向里挨个试，对的那个两侧数字会和游戏里一致。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
             }
         } header: {
             Text("4 · 奥义点通道")
