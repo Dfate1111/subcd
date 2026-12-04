@@ -410,6 +410,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     private let analyzer = FrameAnalyzer()
     private let audioDetector = AudioSpikeDetector()
+    private let matcher = AudioTemplateMatcher()
+    private var templateScore: Double = 0
+    private var lastTemplateHit: CFTimeInterval = -.greatestFiniteMagnitude
+    private var capturing = false
     private var state = SubstituteCDState(config: SharedStore.loadConfig())
 
     private var lastFrameTime = CACurrentMediaTime()
@@ -439,6 +443,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
         state.beginWarmup()
         analyzer.resetHistory()
         audioDetector.reset()
+        matcher.install(SharedStore.loadTemplate())
+        templateScore = 0
+        lastTemplateHit = -.greatestFiniteMagnitude
+        capturing = false
         audioLast = AudioSpikeDetector.Result()
         lastAudioHitTime = -.greatestFiniteMagnitude
         lastAudioSampleTime = -.greatestFiniteMagnitude
@@ -478,6 +486,12 @@ final class SampleHandler: RPBroadcastSampleHandler {
         case "hello", "wantcfg":
             // 主 App 在等我们，让它把配置再推一遍
             requestConfig()
+        case "recstart":
+            // 主 App 点「录制替身音效」：开始采 4 秒，结束后自动存最响的一段
+            capturing = true
+            matcher.startRecording()
+        case "recping":
+            if !matcher.isRecording { capturing = false }
         default:
             break
         }
@@ -521,6 +535,24 @@ final class SampleHandler: RPBroadcastSampleHandler {
         if r.spike {
             lastAudioHitTime = CACurrentMediaTime()
         }
+
+        // 音效模板：喂样本 → 算相似度。命中写时间戳，由视频帧消费。
+        matcher.feed(sampleBuffer)
+        templateScore = matcher.similarity()
+        if state.config.useTemplate, templateScore >= state.config.templateMinScore {
+            lastTemplateHit = CACurrentMediaTime()
+        }
+
+        // 录制结束判定：录满一段就把最响的那截存成模板
+        if capturing && !matcher.isRecording {
+            capturing = false
+            if let t = matcher.finishRecording() {
+                SharedStore.saveTemplate(t)
+                SharedBus.post("captured")
+            } else {
+                SharedBus.post("capturefail")
+            }
+        }
     }
 
     /// 视频通道：出指标 → 融合 → 更新倒计时 → 发布
@@ -553,7 +585,12 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         let health = ChannelHealth(audio: audioAlive, video: true)
         let chakra = ChakraScanner.points(pixelBuffer, config: cfg)
-        let remaining = state.update(signals, health: health, chakra: chakra)
+        let templateHit = cfg.useTemplate
+            && (now - lastTemplateHit) <= 0.25
+        let remaining = state.update(signals,
+                                     health: health,
+                                     chakra: chakra,
+                                     templateHit: templateHit)
 
         // 5Hz 发布。每条指标都是一次跨进程通知，10Hz 会让 60fps 的采集线程
         // 平白多出一倍 IPC；数字显示 5Hz 已经够跟手。
@@ -572,7 +609,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 audioAlive: audioAlive,
                 luma: m.luma,
                 fmt: Int(m.fmt),
-                chakra: state.chakraPoints))
+                chakra: state.chakraPoints,
+                templateScore: templateScore))
             if abs(remaining - lastWrittenRemaining) > 0.005 {
                 lastWrittenRemaining = remaining
                 SharedStore.writeRemaining(remaining)
