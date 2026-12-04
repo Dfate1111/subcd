@@ -269,7 +269,13 @@ struct ContentView: View {
                             value: Binding(
                                 get: { config.framesToTrigger },
                                 set: { config.framesToTrigger = $0; save() }),
-                            in: 1...6)
+                            in: 1...20)
+
+                    Stepper("白亮连续帧数：\(config.whiteFrames)",
+                            value: Binding(
+                                get: { config.whiteFrames },
+                                set: { config.whiteFrames = $0; save() }),
+                            in: 1...15)
 
                     Stepper("锁定：\(String(format: "%.1f", config.lockSeconds)) s",
                             value: Binding(
