@@ -407,6 +407,9 @@ struct ContentView: View {
                               hot: metrics.luma < 20)
                     metricRow("帧格式", value: metrics.fmt == 0 ? "—" : fourCC(metrics.fmt),
                               hot: metrics.fmt != 0 && metrics.fmt != 0x42475241)
+                    if metrics.white > 0.92 && metrics.diff < 0.002 {
+                        metricRow("画面状态", value: "静态白屏，已忽略", hot: false)
+                    }
 
                     metricRow("综合分数",
                               value: String(format: "%.2f / %.1f", metrics.score, config.fireLevel),
