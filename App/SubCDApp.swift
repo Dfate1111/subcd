@@ -297,10 +297,10 @@ struct ContentView: View {
                             set: { config.whiteLevel = Int($0); save() }),
                             range: 150...250, step: 5, fmt: "%.0f")
 
-                        sliderRow("白亮占比下限", value: Binding(
+                        sliderRow("白亮跃升下限", value: Binding(
                             get: { config.whiteRatioMin },
                             set: { config.whiteRatioMin = $0; save() }),
-                            range: 0.01...0.25, step: 0.005, fmt: "%.3f")
+                            range: 0.02...0.40, step: 0.01, fmt: "%.2f")
 
                         sliderRow("帧差下限", value: Binding(
                             get: { config.meanDiffMin },
@@ -312,10 +312,10 @@ struct ContentView: View {
                             set: { config.fgPixelThreshold = Int($0); save() }),
                             range: 8...60, step: 1, fmt: "%.0f")
 
-                        sliderRow("前景占比下限", value: Binding(
+                        sliderRow("前景跃升下限", value: Binding(
                             get: { config.fgRatioMin },
                             set: { config.fgRatioMin = $0; save() }),
-                            range: 0.02...0.60, step: 0.01, fmt: "%.2f")
+                            range: 0.05...0.70, step: 0.01, fmt: "%.2f")
 
                         sliderRow("质心位移下限", value: Binding(
                             get: { config.fgShiftMin },
@@ -336,7 +336,7 @@ struct ContentView: View {
                     DisclosureGroup("通道权重", isExpanded: $showFusion) {
                         sliderRow("白亮权重", value: Binding(
                             get: { config.wWhite }, set: { config.wWhite = $0; save() }),
-                            range: 0...2, step: 0.1, fmt: "%.1f")
+                            range: 0...3, step: 0.1, fmt: "%.1f")
                         sliderRow("帧差权重", value: Binding(
                             get: { config.wDiff }, set: { config.wDiff = $0; save() }),
                             range: 0...2, step: 0.1, fmt: "%.1f")
@@ -405,11 +405,13 @@ struct ContentView: View {
                 // ── 实时指标（调参时看这里） ──
                 Section {
                     metricRow("白亮占比", value: String(format: "%.4f", metrics.white),
-                              hot: metrics.white >= config.whiteRatioMin)
+                              hot: false)
                     metricRow("帧差", value: String(format: "%.4f", metrics.diff),
                               hot: metrics.diff >= config.meanDiffMin)
+                    // 白亮与前景现在比的是「相对基线的跃升」，原始值不再直接对标尺，
+                    // 所以这两行不点亮，只在数值上给出绝对值供参考。
                     metricRow("前景占比", value: String(format: "%.3f", metrics.fgRatio),
-                              hot: metrics.fgRatio >= config.fgRatioMin)
+                              hot: false)
                     metricRow("质心位移", value: String(format: "%.3f", metrics.fgShift),
                               hot: metrics.fgShift >= config.fgShiftMin)
                     // 两条诊断：亮度贴 0 = 拿到黑帧；格式不是 BGRA = 走了 CIImage 兜底。
