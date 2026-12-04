@@ -37,7 +37,7 @@ struct FrameMetrics {
     /// ROI 内的平均灰度（0..255）。诊断用：如果是黑帧这里会贴着 0。
     var luma: Double = 0
     /// 源帧的像素格式。诊断用：不是 32BGRA 时会走 CIImage 兜底路径。
-    var fmt: Int32 = 0
+    var fmt: UInt32 = 0
 }
 
 // MARK: - 帧分析器
@@ -126,7 +126,7 @@ final class FrameAnalyzer {
         return p
     }
 
-    private func analyzeViaCI(_ pixelBuffer: CVPixelBuffer, config: CDConfig, fmt: Int32) -> FrameMetrics {
+    private func analyzeViaCI(_ pixelBuffer: CVPixelBuffer, config: CDConfig, fmt: UInt32) -> FrameMetrics {
         if pool == nil { pool = makePool() }
         guard let pool else { return FrameMetrics(fmt: fmt) }
 
@@ -160,7 +160,7 @@ final class FrameAnalyzer {
                       x0: Int, x1: Int, y0: Int, y1: Int,
                       step: Int,
                       config: CDConfig,
-                      fmt: Int32) -> FrameMetrics {
+                      fmt: UInt32) -> FrameMetrics {
         let cols = (x1 - x0) / step
         let rows = (y1 - y0) / step
         guard cols > 0, rows > 0 else { return FrameMetrics(fmt: fmt) }
