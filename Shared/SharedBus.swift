@@ -18,7 +18,10 @@ enum SharedBus {
 
     // MARK: - 发送
 
-    /// kind: fire / cfg / metrics / active；payload 不能含 "."
+    /// kind: fire / cfg / metrics / active / alive / hello / wantcfg / remain。
+    /// 同一条消息走两条腿：Darwin 通知 + 本地 TCP。哪条通就用哪条——
+    /// Darwin 便宜但可能被扩展沙箱吞掉，TCP 稳但要多一份 socket 开销，
+    /// 两边都发才能真正做到「总有一条能到」。
     static func post(_ kind: String, _ payload: String = "") {
         let name = payload.isEmpty ? "\(root).\(kind)" : "\(root).\(kind).\(payload)"
         CFNotificationCenterPostNotification(
@@ -27,6 +30,8 @@ enum SharedBus {
             nil,
             nil,
             true)
+        let body = payload.isEmpty ? kind : "\(kind)|\(payload)"
+        BusTCP.send(body, port: BusRoute.peerPort)
     }
 
     /// 配置下发（主 App → 扩展）。JSON 走 base64 避免 "." 与分隔符冲突。
@@ -104,6 +109,14 @@ enum SharedBus {
             // 不用加锁），主 App 需要主线程时自己切。
             handler(kind, payload)
         }
+    }
+
+    /// 把 TCP 收到的一行拆成 (kind, payload)，与 Darwin 回调同构。
+    /// "metrics|0.10|0.02|..." → ("metrics", "0.10|0.02|...")
+    static func split(line: String) -> (String, String)? {
+        let parts = line.split(separator: "|", maxSplits: 1).map(String.init)
+        guard let kind = parts.first, !kind.isEmpty else { return nil }
+        return (kind, parts.count > 1 ? parts[1] : "")
     }
 
     // MARK: - 解码
