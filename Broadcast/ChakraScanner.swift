@@ -61,7 +61,7 @@ enum ChakraScanner {
 
         // 这一排点如果整体跑到画面外，说明点位没校准好，直接报读不出。
         let lastX = firstX * fw + stepPx * Double(count - 1)
-        guard cy > r, cy < height - r, firstX * fw > r, lastX < fw - r else { return -1 }
+        guard cy > r, cy < height - r, firstX * fw > Double(r), lastX < fw - Double(r) else { return -1 }
 
         var lit = 0
         for i in 0..<count {
