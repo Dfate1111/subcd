@@ -146,6 +146,7 @@ struct ContentView: View {
     @StateObject private var pip = PiPHost()
     @State private var config = SharedStore.loadConfig()
     @State private var showChakra = false
+    @State private var showPicker = false
     @State private var sideHintFromOCR = ""
 
     private let ticker = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
@@ -181,6 +182,11 @@ struct ContentView: View {
                 // 认错一次整场读数就是反的，还不报错，比读不出来危险得多。
                 // 现在识别结果只做提示，实际监视侧永远以手动选择为准。
                 sideHintFromOCR = (mine == 0) ? "识别到我方在左，对手在右" : "识别到我方在右，对手在左"
+            }
+            .sheet(isPresented: $showPicker) {
+                PointPickerView(config: $config) {
+                    save()
+                }
             }
         }
         .navigationViewStyle(.stack)
@@ -404,6 +410,13 @@ struct ContentView: View {
                         value: Binding(get: { config.chakraCount },
                                        set: { config.chakraCount = $0; save() }),
                         in: 3...6)
+
+                Button {
+                    showPicker = true
+                } label: {
+                    Label("用截图取点（推荐）", systemImage: "target")
+                }
+                .foregroundColor(.blue)
 
                 Button("重置点位到实测值") {
                     config.chakraX = 0.1605
