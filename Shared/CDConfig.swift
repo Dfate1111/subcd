@@ -403,6 +403,11 @@ enum SharedStore {
         var score: Double = 0
         var reason: String = ""
         var audioAlive: Bool = false
+        /// ROI 内的平均灰度（0..255）。贴 0 说明扩展拿到的是黑帧，
+        /// 这时候所有视觉通道都会归零，和「阈值太高」完全是两回事。
+        var luma: Double = 0
+        /// 源帧像素格式（FourCC）。不是 32BGRA 时走 CIImage 兜底路径。
+        var fmt: Int = 0
     }
 
     static func writeMetrics(_ m: Metrics) {
