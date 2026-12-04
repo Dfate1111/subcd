@@ -58,7 +58,10 @@ enum SharedBus {
             String(m.fmt),
             f(m.luma),
             String(m.chakra),
-            f(m.templateScore)
+            f(m.templateScore),
+            String(m.leftChakra),
+            String(m.rightChakra),
+            String(m.mySide)
         ]
         post("metrics", parts.joined(separator: "|"))
     }
@@ -151,6 +154,9 @@ enum SharedBus {
             luma: p.count >= 12 ? (Double(p[11]) ?? 0) : 0,
             fmt: p.count >= 12 ? (Int(p[10]) ?? 0) : 0,
             chakra: p.count >= 13 ? (Int(p[12]) ?? -1) : -1,
-            templateScore: p.count >= 14 ? (Double(p[13]) ?? 0) : 0)
+            templateScore: p.count >= 14 ? (Double(p[13]) ?? 0) : 0,
+            leftChakra: p.count >= 15 ? (Int(p[14]) ?? -1) : -1,
+            rightChakra: p.count >= 16 ? (Int(p[15]) ?? -1) : -1,
+            mySide: p.count >= 17 ? (Int(p[16]) ?? -1) : -1)
     }
 }
