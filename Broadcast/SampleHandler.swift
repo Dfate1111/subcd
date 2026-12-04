@@ -411,14 +411,17 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private let analyzer = FrameAnalyzer()
     private let audioDetector = AudioSpikeDetector()
     private let matcher = AudioTemplateMatcher()
+    private let nickReader = NickReader()
+    private let nickQueue = DispatchQueue(label: "subcd.nick", qos: .utility)
+    /// 昵称识别很慢（几十到几百毫秒），必须离开 60fps 的采集线程
+    private var nickBusy = false
+    private var lastNickTry: CFTimeInterval = -.greatestFiniteMagnitude
+    /// 我方在左(0)/在右(1)，-1 表示这局还没判出来
+    private var sideDetected: Int = -1
     private var templateScore: Double = 0
     private var lastTemplateHit: CFTimeInterval = -.greatestFiniteMagnitude
     private var capturing = false
 
-    /// 左右两侧奥义点校准：窗口结束时间（0 表示没在校准）与上一次读数
-    private var sideCalibUntil: CFTimeInterval = 0
-    private var calibLastLeft: Int = -1
-    private var calibLastRight: Int = -1
     private var state = SubstituteCDState(config: SharedStore.loadConfig())
 
     private var lastFrameTime = CACurrentMediaTime()
@@ -451,6 +454,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
         matcher.install(SharedStore.loadTemplate())
         templateScore = 0
         lastTemplateHit = -.greatestFiniteMagnitude
+        // 每次开始广播都重判阵营：中途可能换了对手、也可能换了边
+        sideDetected = -1
+        lastNickTry = -.greatestFiniteMagnitude
         capturing = false
         audioLast = AudioSpikeDetector.Result()
         lastAudioHitTime = -.greatestFiniteMagnitude
@@ -498,41 +504,40 @@ final class SampleHandler: RPBroadcastSampleHandler {
         case "recping":
             if !matcher.isRecording { capturing = false }
         case "sidecalib":
-            // 主 App 点了「自动识别我方」：开 12 秒对比窗口。
-            // 这期间玩家自己放一次替身，减 1 的那一侧就是我方。
-            sideCalibUntil = CACurrentMediaTime() + 12
-            calibLastLeft = -1
-            calibLastRight = -1
+            // 昵称改了或者换人了：清掉判定结果，下一帧重新认
+            sideDetected = -1
+            lastNickTry = -.greatestFiniteMagnitude
             SharedBus.post("sidelisten")
         default:
             break
         }
     }
 
-    /// 观察两侧点数，谁先减 1 谁就是我方，立刻把结果报给主 App。
+    /// 靠血条旁的昵称把「我在哪一侧」判出来。
     ///
-    /// 之所以能这么判：替身固定扣自己 1 点，对手放替身只会动对手那侧。
-    /// 所以校准期间让玩家放一次替身就够了，不需要任何界面识别的猜测。
-    private func calibrateSideIfNeeded(left: Int, right: Int) {
-        guard sideCalibUntil > 0 else { return }
+    /// 决斗场两条血条、两排奥义点在视觉上是对称的，画面里唯一能当身份锚点的
+    /// 就是玩家昵称自己那行字。判出昵称在左还是右之后，另一侧才是要计时的对手，
+    /// 结果写进 config.chakraSide，整局不再跑 OCR。
+    private func detectSideIfNeeded(_ pixelBuffer: CVPixelBuffer, cfg: CDConfig) {
+        guard sideDetected < 0, !nickBusy, !cfg.myNickname.isEmpty else { return }
         let now = CACurrentMediaTime()
-        if now > sideCalibUntil {
-            sideCalibUntil = 0
-            SharedBus.post("sidefail")
-            return
+        guard now - lastNickTry >= 3.0 else { return }
+        lastNickTry = now
+        nickBusy = true
+
+        let mine = cfg.myNickname
+        let pb = pixelBuffer
+        nickQueue.async { [weak self] in
+            guard let self else { return }
+            let s = self.nickReader.side(of: mine, in: pb)
+            DispatchQueue.main.async {
+                if let s = s, self.sideDetected < 0 {
+                    self.sideDetected = s
+                    SharedBus.post("side", String(s))
+                }
+                self.nickBusy = false
+            }
         }
-        if calibLastLeft >= 0, left == calibLastLeft - 1 {
-            sideCalibUntil = 0
-            SharedBus.post("side", "0")
-            return
-        }
-        if calibLastRight >= 0, right == calibLastRight - 1 {
-            sideCalibUntil = 0
-            SharedBus.post("side", "1")
-            return
-        }
-        if left >= 0 { calibLastLeft = left }
-        if right >= 0 { calibLastRight = right }
     }
 
     /// 主动索取一次配置。扩展可能比主 App 晚启动，那时主 App 早就发过 cfg 了，
@@ -623,11 +628,17 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         let health = ChannelHealth(audio: audioAlive, video: true)
 
-        // 两侧都读——校准流程要靠对比两侧才知道哪个是我方。单次只多花 4 个采样块。
+        // 两侧都读——判阵营、以及给界面核对用
         let leftPoints = ChakraScanner.points(pixelBuffer, side: 0, config: cfg)
         let rightPoints = ChakraScanner.points(pixelBuffer, side: 1, config: cfg)
-        calibrateSideIfNeeded(left: leftPoints, right: rightPoints)
-        let chakra = (cfg.chakraSide == 1) ? rightPoints : leftPoints
+        detectSideIfNeeded(pixelBuffer, cfg: cfg)
+
+        // 昵称判定优先；还没判出来时退回手动设置
+        let opponentSide = sideDetected >= 0 ? (1 - sideDetected) : cfg.chakraSide
+        if sideDetected >= 0 && state.config.chakraSide != opponentSide {
+            state.config.chakraSide = opponentSide
+        }
+        let chakra = (opponentSide == 1) ? rightPoints : leftPoints
 
         let before = state.triggerCount
         let templateHit = cfg.useTemplate
@@ -660,7 +671,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 luma: m.luma,
                 fmt: Int(m.fmt),
                 chakra: state.chakraPoints,
-                templateScore: templateScore))
+                templateScore: templateScore,
+                leftChakra: leftPoints,
+                rightChakra: rightPoints,
+                mySide: sideDetected))
             if abs(remaining - lastWrittenRemaining) > 0.005 {
                 lastWrittenRemaining = remaining
                 SharedStore.writeRemaining(remaining)
