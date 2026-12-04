@@ -404,6 +404,16 @@ struct ContentView: View {
                         value: Binding(get: { config.chakraCount },
                                        set: { config.chakraCount = $0; save() }),
                         in: 3...6)
+
+                Button("重置点位到实测值") {
+                    config.chakraX = 0.1605
+                    config.chakraY = 0.1153
+                    config.chakraStepX = 0.0130
+                    config.chakraRightX = 0.8375
+                    config.chakraCount = 4
+                    save()
+                }
+                .foregroundColor(.blue)
             }
         } header: {
             Text("4 · 奥义点通道")
@@ -443,6 +453,12 @@ struct ContentView: View {
             row("上次触发", bus.metrics.reason.isEmpty ? "—" : "对手点数 -1", hot: true)
             row("采集画面", bus.metrics.bufW > 0
                 ? "\(bus.metrics.bufW) × \(bus.metrics.bufH)" : "—", hot: false)
+            // 生效点位。读数不对时先看这一行——它显示的是真正拿去算像素的
+            // 归一化坐标，和截图里量出来的值一对就知道是配置旧了还是位置偏了。
+            row("生效点位", String(format: "左%.4f 右%.4f 距%.4f ×%d",
+                                config.chakraX, config.chakraRightX,
+                                config.chakraStepX, config.chakraCount),
+                hot: false)
         } header: {
             Text("5 · 实时")
         }
