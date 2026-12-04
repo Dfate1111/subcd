@@ -118,25 +118,27 @@ struct CDConfig: Codable, Equatable {
     /// 不像画面亮度那样要靠猜。它一旦可用就不该再让视觉通道抢答。
     var useChakra: Bool = true
 
-    /// 左边的第一颗点在屏幕上的归一化横坐标（血条正下方那排菱形的第一颗）。
-    var chakraX: Double = 0.081
+    /// 左边的第一颗点在屏幕上的归一化横坐标。
+    /// 1920×1080 基准下实测 206 像素（左方第一豆），换算成 0.107。
+    var chakraX: Double = 0.1073
 
-    /// 点中心的归一化纵坐标。一整排点共用这个高度。
-    var chakraY: Double = 0.070
+    /// 点中心的归一化纵坐标。1920×1080 基准下 110 像素，换算 0.102。
+    var chakraY: Double = 0.1019
 
-    /// 相邻两颗点之间的归一化横距。实测 1904 宽画面上约 32 像素。
-    var chakraStepX: Double = 0.0168
+    /// 相邻两颗点之间的归一化横距。实测 30.5 像素，换算 0.0159。
+    var chakraStepX: Double = 0.0159
 
-    /// 右边（对方）第一颗点的归一化横坐标。
-    var chakraRightX: Double = 0.799
+    /// 右边（对方）第一颗点的归一化横坐标。实测 1708 像素，换算 0.890。
+    /// 注意右侧的点是从右往左排的，第一颗最靠右。
+    var chakraRightX: Double = 0.8896
 
-    /// 采样半径（归一化，相对宽度）。菱形本身就 20 来像素，取中心一小块就够。
+    /// 采样半径（归一化，已不参与判定：单点固定取 3×3 平均）
     var chakraRadius: Double = 0.0040
 
-    /// 单点判亮的亮度门槛（0-255）。空槽是暗青底，点亮的蓝菱形亮度高得多。
-    var chakraLevel: Int = 120
+    /// 亮度门槛（YUV 路径用）。暗青 Y 上界约 60、亮蓝下界约 89，取 70 最稳。
+    var chakraLevel: Int = 70
 
-    /// 一排几个点
+    /// 一排几个点。普通忍者 4 个，部分忍者 6 个。
     var chakraCount: Int = 4
 
     /// 监视哪一侧：0 = 左（我方），1 = 右（对方）。默认盯对方。
@@ -176,8 +178,10 @@ struct CDConfig: Codable, Equatable {
         case useAudio, audioSpikeDb, audioFloorDb, audioBandRatioMin, audioSoloTrigger
         case wWhite, wDiff, wFg, wShift, wAudio, whiteFrames
         case useChakra = "useChakraV2"
-        case chakraX, chakraY, chakraStepX, chakraRightX, chakraRadius
-        case chakraLevel, chakraCount, chakraSide
+        case chakraX = "chakraX2", chakraY = "chakraY2"
+        case chakraStepX = "chakraStepX2", chakraRightX = "chakraRightX2"
+        case chakraRadius, chakraLevel = "chakraLevel2", chakraCount = "chakraCount2"
+        case chakraSide
         case useTemplate, templateMinScore
         case fireLevel, instantLevel, audioSoloLevel
         case roiX, roiY, roiW, roiH
