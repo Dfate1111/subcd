@@ -21,7 +21,7 @@ enum CDMath {
     static let defaultCD: Double = 15.0
 
     /// 归一化 ROI（原点是左上角，16:9 画布）。
-    static let defaultROI = CGRect(x: 0.30, y: 0.20, width: 0.40, height: 0.60)
+    static let defaultROI = CGRect(x: 0.33, y: 0.42, width: 0.34, height: 0.42)
 
     /// 音频通道：FFT 点数。512 @48kHz ≈ 10.7ms 一窗。
     static let fftSize = 512
@@ -50,10 +50,10 @@ struct CDConfig: Codable, Equatable {
     var cdSeconds: Double = CDMath.defaultCD
 
     /// 触发后锁定秒数，避免一次替身重复计数
-    var lockSeconds: Double = 1.0
+    var lockSeconds: Double = 3.0
 
     /// 连续多少帧过线才确认
-    var framesToTrigger: Int = 6
+    var framesToTrigger: Int = 4
 
     /// 开始采集后的预热秒数：这段内不触发，留给背景模型建立（开局加载动画很亮）
     var warmupSeconds: Double = 1.5
@@ -100,7 +100,7 @@ struct CDConfig: Codable, Equatable {
     /// 白亮跃升需要连续满足的帧数。
     /// 刀光、暴击白闪、冲击波都是一两帧的尖峰；替身烟团会连成 0.3 秒以上。
     /// 这一条比调门槛数值更管用——把门槛往上调，真替身也会一起漏掉。
-    var whiteFrames: Int = 5
+    var whiteFrames: Int = 4
 
     /// 触发所需融合分数。默认 2.6 ≈ 白烟满分(2.0) + 任意一路及格。
     var fireLevel: Double = 2.6
@@ -118,20 +118,29 @@ struct CDConfig: Codable, Equatable {
     /// 不像画面亮度那样要靠猜。它一旦可用就不该再让视觉通道抢答。
     var useChakra: Bool = true
 
-    /// 奥义点的外框（归一化）。四个点横排在框里，按 4 等分切开各判一次。
-    var chakraX: Double = 0.05
-    var chakraY: Double = 0.12
-    var chakraW: Double = 0.30
-    var chakraH: Double = 0.06
+    /// 左边的第一颗点在屏幕上的归一化横坐标（血条正下方那排菱形的第一颗）。
+    var chakraX: Double = 0.081
 
-    /// 单点判亮的亮度门槛（0-255）。奥义点是发光的黄橙圆点，背景是暗色。
-    var chakraLevel: Int = 165
+    /// 点中心的归一化纵坐标。一整排点共用这个高度。
+    var chakraY: Double = 0.070
 
-    /// 单点内部亮像素占比超过这个值才算这一点点亮
-    var chakraLitRatio: Double = 0.22
+    /// 相邻两颗点之间的归一化横距。实测 1904 宽画面上约 32 像素。
+    var chakraStepX: Double = 0.0168
+
+    /// 右边（对方）第一颗点的归一化横坐标。
+    var chakraRightX: Double = 0.799
+
+    /// 采样半径（归一化，相对宽度）。菱形本身就 20 来像素，取中心一小块就够。
+    var chakraRadius: Double = 0.0040
+
+    /// 单点判亮的亮度门槛（0-255）。空槽是暗青底，点亮的蓝菱形亮度高得多。
+    var chakraLevel: Int = 120
 
     /// 一排几个点
     var chakraCount: Int = 4
+
+    /// 监视哪一侧：0 = 左（我方），1 = 右（对方）。默认盯对方。
+    var chakraSide: Int = 1
 
     // ── 通道 7：替身音效模板 ──
 
@@ -166,8 +175,9 @@ struct CDConfig: Codable, Equatable {
         case fgPixelThreshold, fgRatioMin, fgShiftMin
         case useAudio, audioSpikeDb, audioFloorDb, audioBandRatioMin, audioSoloTrigger
         case wWhite, wDiff, wFg, wShift, wAudio, whiteFrames
-        case useChakra, chakraX, chakraY, chakraW, chakraH
-        case chakraLevel, chakraLitRatio, chakraCount
+        case useChakra = "useChakraV2"
+        case chakraX, chakraY, chakraStepX, chakraRightX, chakraRadius
+        case chakraLevel, chakraCount, chakraSide
         case useTemplate, templateMinScore
         case fireLevel, instantLevel, audioSoloLevel
         case roiX, roiY, roiW, roiH
@@ -200,14 +210,14 @@ struct CDConfig: Codable, Equatable {
         fireLevel = try c.decodeIfPresent(Double.self, forKey: .fireLevel) ?? d.fireLevel
         instantLevel = try c.decodeIfPresent(Double.self, forKey: .instantLevel) ?? d.instantLevel
         audioSoloLevel = try c.decodeIfPresent(Double.self, forKey: .audioSoloLevel) ?? d.audioSoloLevel
-        useChakra = try c.decodeIfPresent(Bool.self, forKey: .useChakra) ?? d.useChakra
-        chakraX = try c.decodeIfPresent(Double.self, forKey: .chakraX) ?? d.chakraX
+        useChakra = try c.decodeIfPresent(Bool.self, forKey: .useChakra) ?? d.useChakra        chakraX = try c.decodeIfPresent(Double.self, forKey: .chakraX) ?? d.chakraX
         chakraY = try c.decodeIfPresent(Double.self, forKey: .chakraY) ?? d.chakraY
-        chakraW = try c.decodeIfPresent(Double.self, forKey: .chakraW) ?? d.chakraW
-        chakraH = try c.decodeIfPresent(Double.self, forKey: .chakraH) ?? d.chakraH
+        chakraStepX = try c.decodeIfPresent(Double.self, forKey: .chakraStepX) ?? d.chakraStepX
+        chakraRightX = try c.decodeIfPresent(Double.self, forKey: .chakraRightX) ?? d.chakraRightX
+        chakraRadius = try c.decodeIfPresent(Double.self, forKey: .chakraRadius) ?? d.chakraRadius
         chakraLevel = try c.decodeIfPresent(Int.self, forKey: .chakraLevel) ?? d.chakraLevel
-        chakraLitRatio = try c.decodeIfPresent(Double.self, forKey: .chakraLitRatio) ?? d.chakraLitRatio
         chakraCount = try c.decodeIfPresent(Int.self, forKey: .chakraCount) ?? d.chakraCount
+        chakraSide = try c.decodeIfPresent(Int.self, forKey: .chakraSide) ?? d.chakraSide
         useTemplate = try c.decodeIfPresent(Bool.self, forKey: .useTemplate) ?? d.useTemplate
         templateMinScore = try c.decodeIfPresent(Double.self, forKey: .templateMinScore) ?? d.templateMinScore
         roiX = try c.decodeIfPresent(Double.self, forKey: .roiX) ?? d.roiX
@@ -358,11 +368,18 @@ struct SubstituteCDState {
         let whitePresent = whiteStreak >= cfg.whiteFrames
 
         lastScore = score
+
+        // 严格判据：白烟、前景、位移必须**同帧**在场。
+        // 只要放宽到「任意一路满分就能凑够分数」，血条滚动、技能图标转圈、
+        // 连击数字、回合横幅进出的那几帧都能把某一路顶到 1.0，于是乱开表。
+        // 真正的替身是一团白烟 + 人物换了位置，三件事必然同时发生。
+        let triplePresent = vWhite >= 0.5 && vFg >= 0.5 && vShift >= 0.3
+
         // 单帧即触发也必须有白亮底子，否则连打的白闪照样能瞬间开表
-        lastInstant = score >= cfg.instantLevel && whiteStreak >= 2
+        lastInstant = score >= cfg.instantLevel && whiteStreak >= 2 && triplePresent
 
         let audioOnly = cfg.audioSoloTrigger && vAudio >= 1 && score >= cfg.audioSoloLevel
-        let passed = audioOnly || (whitePresent && score >= cfg.fireLevel)
+        let passed = audioOnly || (whitePresent && triplePresent && score >= cfg.fireLevel)
 
         // 4b) 替身音效命中：只有「当前没有在计时」才算新事件。
         //     已经在冷却里说明这次多半是自己放的、或者是对手刚才那一下的尾音，
@@ -384,16 +401,23 @@ struct SubstituteCDState {
 
         hits = passed ? hits + 1 : 0
 
+        // 4c) 点数读得到的时候，视觉通道一律闭嘴。
+        //     参考同类工具的做法：既然能直接数出「少了一点」，就没必要再去猜
+        //     「这团白是不是烟」。血条滚动、技能图标转圈、回合横幅进出都会
+        //     在视觉通道上留下满分的假信号，而点数不会说谎。
+        let chakraTrusted = cfg.useChakra && chakra >= 0 && chakra <= cfg.chakraCount
+        let visualFire = !chakraTrusted
+
         var fire = false
         var reason = ""
         if lockLeft <= 0 && warmLeft <= 0 {
             if chakraFire {
                 fire = true
                 reason = "C"
-            } else if lastInstant {
+            } else if visualFire, lastInstant {
                 fire = true
                 reason = "!" + dominantChannel()
-            } else if passed && hits >= cfg.framesToTrigger {
+            } else if visualFire, passed, hits >= cfg.framesToTrigger {
                 fire = true
                 reason = dominantChannel()
             }
