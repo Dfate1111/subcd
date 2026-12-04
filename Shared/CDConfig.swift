@@ -111,6 +111,28 @@ struct CDConfig: Codable, Equatable {
     /// 允许音频单独触发时的门槛（音频满分 1.2 > 1.0，所以能过）
     var audioSoloLevel: Double = 1.0
 
+    // ── 通道 6：奥义点（确定性信号，优先级最高） ──
+
+    /// 火影手游里替身术固定扣 1 个奥义点，奥义扣 4 个。
+    /// 所以「点数恰好减 1」几乎等价于「对面用了替身」——这是离散事件，
+    /// 不像画面亮度那样要靠猜。它一旦可用就不该再让视觉通道抢答。
+    var useChakra: Bool = true
+
+    /// 奥义点的外框（归一化）。四个点横排在框里，按 4 等分切开各判一次。
+    var chakraX: Double = 0.05
+    var chakraY: Double = 0.12
+    var chakraW: Double = 0.30
+    var chakraH: Double = 0.06
+
+    /// 单点判亮的亮度门槛（0-255）。奥义点是发光的黄橙圆点，背景是暗色。
+    var chakraLevel: Int = 165
+
+    /// 单点内部亮像素占比超过这个值才算这一点点亮
+    var chakraLitRatio: Double = 0.22
+
+    /// 一排几个点
+    var chakraCount: Int = 4
+
     // ── ROI（归一化） ──
 
     var roiX: Double = Double(CDMath.defaultROI.minX)
@@ -118,8 +140,7 @@ struct CDConfig: Codable, Equatable {
     var roiW: Double = Double(CDMath.defaultROI.width)
     var roiH: Double = Double(CDMath.defaultROI.height)
 
-    var roi: CGRect {
-        get { CGRect(x: roiX, y: roiY, width: roiW, height: roiH) }
+    var roi: CGRect {        get { CGRect(x: roiX, y: roiY, width: roiW, height: roiH) }
         set {
             roiX = Double(newValue.minX); roiY = Double(newValue.minY)
             roiW = Double(newValue.width); roiH = Double(newValue.height)
@@ -136,6 +157,8 @@ struct CDConfig: Codable, Equatable {
         case fgPixelThreshold, fgRatioMin, fgShiftMin
         case useAudio, audioSpikeDb, audioFloorDb, audioBandRatioMin, audioSoloTrigger
         case wWhite, wDiff, wFg, wShift, wAudio, whiteFrames
+        case useChakra, chakraX, chakraY, chakraW, chakraH
+        case chakraLevel, chakraLitRatio, chakraCount
         case fireLevel, instantLevel, audioSoloLevel
         case roiX, roiY, roiW, roiH
     }
@@ -167,6 +190,14 @@ struct CDConfig: Codable, Equatable {
         fireLevel = try c.decodeIfPresent(Double.self, forKey: .fireLevel) ?? d.fireLevel
         instantLevel = try c.decodeIfPresent(Double.self, forKey: .instantLevel) ?? d.instantLevel
         audioSoloLevel = try c.decodeIfPresent(Double.self, forKey: .audioSoloLevel) ?? d.audioSoloLevel
+        useChakra = try c.decodeIfPresent(Bool.self, forKey: .useChakra) ?? d.useChakra
+        chakraX = try c.decodeIfPresent(Double.self, forKey: .chakraX) ?? d.chakraX
+        chakraY = try c.decodeIfPresent(Double.self, forKey: .chakraY) ?? d.chakraY
+        chakraW = try c.decodeIfPresent(Double.self, forKey: .chakraW) ?? d.chakraW
+        chakraH = try c.decodeIfPresent(Double.self, forKey: .chakraH) ?? d.chakraH
+        chakraLevel = try c.decodeIfPresent(Int.self, forKey: .chakraLevel) ?? d.chakraLevel
+        chakraLitRatio = try c.decodeIfPresent(Double.self, forKey: .chakraLitRatio) ?? d.chakraLitRatio
+        chakraCount = try c.decodeIfPresent(Int.self, forKey: .chakraCount) ?? d.chakraCount
         roiX = try c.decodeIfPresent(Double.self, forKey: .roiX) ?? d.roiX
         roiY = try c.decodeIfPresent(Double.self, forKey: .roiY) ?? d.roiY
         roiW = try c.decodeIfPresent(Double.self, forKey: .roiW) ?? d.roiW
@@ -236,6 +267,10 @@ struct SubstituteCDState {
     private var fgBase: Double = -1
     /// 白亮跃升连续满足的帧数。刀光只顶一两帧，烟团顶十几帧。
     private var whiteStreak: Int = 0
+    /// 上一帧读到的奥义点数，-1 表示这一帧没读到
+    private var lastChakra: Int = -1
+    /// 最近一次读到的奥义点数，UI 上用来确认框有没有对准
+    private(set) var chakraPoints: Int = -1
 
     init(config: CDConfig = CDConfig(), fps: Double = 60) {
         self.config = config
@@ -260,7 +295,8 @@ struct SubstituteCDState {
     /// 喂一帧，返回剩余 CD（秒）。
     @discardableResult
     mutating func update(_ s: ChannelSignals,
-                         health: ChannelHealth = ChannelHealth()) -> Double {
+                         health: ChannelHealth = ChannelHealth(),
+                         chakra: Int = -1) -> Double {
         let frame = 1.0 / max(fps, 1.0)
         let cfg = config
         lastSignals = s
@@ -315,12 +351,28 @@ struct SubstituteCDState {
         let audioOnly = cfg.audioSoloTrigger && vAudio >= 1 && score >= cfg.audioSoloLevel
         let passed = audioOnly || (whitePresent && score >= cfg.fireLevel)
 
+        // 4) 奥义点：确定性最高的一路。替身固定扣 1 点，奥义扣 4 点。
+        //    只要读到「恰好少 1 点」，就不必等视觉通道投票，当帧直接开表。
+        //    少 2 点以上不认——那是放奥义或被连招打到，不是替身。
+        //    点数回涨（自然回复）不认。
+        chakraPoints = chakra
+        var chakraFire = false
+        if cfg.useChakra && chakra >= 0 && chakra <= cfg.chakraCount {
+            if lastChakra >= 0 && chakra == lastChakra - 1 { chakraFire = true }
+            lastChakra = chakra
+        } else {
+            lastChakra = -1
+        }
+
         hits = passed ? hits + 1 : 0
 
         var fire = false
         var reason = ""
         if lockLeft <= 0 && warmLeft <= 0 {
-            if lastInstant {
+            if chakraFire {
+                fire = true
+                reason = "C"
+            } else if lastInstant {
                 fire = true
                 reason = "!" + dominantChannel()
             } else if passed && hits >= cfg.framesToTrigger {
@@ -452,6 +504,8 @@ enum SharedStore {
         var luma: Double = 0
         /// 源帧像素格式（FourCC）。不是 32BGRA 时走 CIImage 兜底路径。
         var fmt: Int = 0
+        /// 奥义点读数（0..chakraCount），-1 表示没读到
+        var chakra: Int = -1
     }
 
     static func writeMetrics(_ m: Metrics) {
