@@ -34,15 +34,24 @@ struct FrameMetrics {
     var meanDiff: Double = 0
     var fgRatio: Double = 0
     var fgShift: Double = 0
+    /// ROI 内的平均灰度（0..255）。诊断用：如果是黑帧这里会贴着 0。
+    var luma: Double = 0
+    /// 源帧的像素格式。诊断用：不是 32BGRA 时会走 CIImage 兜底路径。
+    var fmt: Int32 = 0
 }
 
 // MARK: - 帧分析器
 
-/// 把任意分辨率的帧渲染到 160×90 的分析画布，然后在 ROI 内统计四路视觉信号：
+/// ROI 内统计四路视觉信号：
 ///   whiteRatio — 白亮像素占比（替身释放的白烟）
 ///   meanDiff   — 与上一帧的平均灰度差（替身是瞬发跳变，稳态高光不算）
 ///   fgRatio    — 前景占比（与慢速背景模型的差异能量，与颜色无关）
 ///   fgShift    — 前景质心位移（替身 = 人物瞬移到身后，质心必然大跨步）
+///
+/// 采样策略：ReplayKit 给的视频帧本来就是 32BGRA，直接在原图上按步长取样，
+/// 不经过 CIContext 缩放。早先那条「先渲染到 160×90 的 pool」的路径依赖
+/// CVPixelBufferPool，pool 一旦创建失败就静默返回全 0 指标——检测彻底不动
+/// 却看不出原因。现在 CI 只作为非 BGRA 格式的兜底。
 final class FrameAnalyzer {
     private let ciContext = CIContext(options: [.cacheIntermediates: false, .workingColorSpace: NSNull()])
     private var pool: CVPixelBufferPool?
@@ -52,7 +61,7 @@ final class FrameAnalyzer {
 
     private var prevGray = [UInt8]()
     private var curGray = [UInt8]()
-    /// 慢速背景模型：每个像素的长期灰度均值
+    /// 慢速背景模型：每个采样点的长期灰度均值
     private var bgGray = [UInt8]()
     /// 背景更新的余数累加器。灰度是整数，若只按「差值/48」取整，慢性漂移
     /// （< 48 的持续偏差）会让背景永远追不上场景，最后整块误判成前景。
@@ -64,6 +73,43 @@ final class FrameAnalyzer {
     private var prevCy: Double = 0.5
     private var hasCentroid = false
 
+    /// 直接采样原图时的步长。原图 1200×2600 量级，ROI 占四成，步长 4 之后
+    /// 每帧只算 4~5 万个点，60fps 绰绰有余。
+    private let directStep = 4
+
+    func analyze(_ pixelBuffer: CVPixelBuffer, config: CDConfig) -> FrameMetrics {
+        let fmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
+
+        if fmt == kCVPixelFormatType_32BGRA {
+            CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+            guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else {
+                return FrameMetrics(fmt: fmt)
+            }
+            let w = CVPixelBufferGetWidth(pixelBuffer)
+            let h = CVPixelBufferGetHeight(pixelBuffer)
+            guard w > 0, h > 0 else { return FrameMetrics(fmt: fmt) }
+
+            let roi = clampedROI(config.roi, w: w, h: h)
+            return scan(px: base.assumingMemoryBound(to: UInt8.self),
+                        bpr: CVPixelBufferGetBytesPerRow(pixelBuffer),
+                        x0: roi.0, x1: roi.1, y0: roi.2, y1: roi.3,
+                        step: directStep, config: config, fmt: fmt)
+        }
+
+        return analyzeViaCI(pixelBuffer, config: config, fmt: fmt)
+    }
+
+    private func clampedROI(_ roi: CGRect, w: Int, h: Int) -> (Int, Int, Int, Int) {
+        let x0 = max(0, min(w - 1, Int(roi.minX * Double(w))))
+        let x1 = min(w, max(x0 + 1, Int(roi.maxX * Double(w))))
+        let y0 = max(0, min(h - 1, Int(roi.minY * Double(h))))
+        let y1 = min(h, max(y0 + 1, Int(roi.maxY * Double(h))))
+        return (x0, x1, y0, y1)
+    }
+
+    // MARK: 兜底路径（非 BGRA）
+
     private func makePool() -> CVPixelBufferPool? {
         let attrs: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
@@ -74,48 +120,54 @@ final class FrameAnalyzer {
             kCVPixelBufferCGBitmapContextCompatibilityKey: true
         ]
         var p: CVPixelBufferPool?
-        let status = CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &p)
-        guard status == kCVReturnSuccess else { return nil }
+        guard CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &p) == kCVReturnSuccess else {
+            return nil
+        }
         return p
     }
 
-    func analyze(_ pixelBuffer: CVPixelBuffer, config: CDConfig) -> FrameMetrics {
+    private func analyzeViaCI(_ pixelBuffer: CVPixelBuffer, config: CDConfig, fmt: Int32) -> FrameMetrics {
         if pool == nil { pool = makePool() }
-        guard let pool else { return FrameMetrics() }
+        guard let pool else { return FrameMetrics(fmt: fmt) }
 
         var out: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out) == kCVReturnSuccess,
-              let dst = out else { return FrameMetrics() }
+              let dst = out else { return FrameMetrics(fmt: fmt) }
 
-        // 1) 缩放到分析画布
         let srcW = Double(CVPixelBufferGetWidth(pixelBuffer))
         let srcH = Double(CVPixelBufferGetHeight(pixelBuffer))
-        guard srcW > 0, srcH > 0 else { return FrameMetrics() }
+        guard srcW > 0, srcH > 0 else { return FrameMetrics(fmt: fmt) }
 
-        let src = CIImage(cvPixelBuffer: pixelBuffer)
-        let scaled = src.transformed(by: CGAffineTransform(
-            scaleX: Double(aw) / srcW,
-            y: Double(ah) / srcH))
+        let scaled = CIImage(cvPixelBuffer: pixelBuffer)
+            .transformed(by: CGAffineTransform(scaleX: Double(aw) / srcW, y: Double(ah) / srcH))
         ciContext.render(scaled, to: dst)
 
-        // 2) 在 ROI 内统计
         CVPixelBufferLockBaseAddress(dst, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(dst, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(dst) else { return FrameMetrics() }
+        guard let base = CVPixelBufferGetBaseAddress(dst) else { return FrameMetrics(fmt: fmt) }
 
-        let bpr = CVPixelBufferGetBytesPerRow(dst)
-        let px = base.assumingMemoryBound(to: UInt8.self)
+        let roi = clampedROI(config.roi, w: aw, h: ah)
+        return scan(px: base.assumingMemoryBound(to: UInt8.self),
+                    bpr: CVPixelBufferGetBytesPerRow(dst),
+                    x0: roi.0, x1: roi.1, y0: roi.2, y1: roi.3,
+                    step: 1, config: config, fmt: fmt)
+    }
 
-        let roi = config.roi
-        let x0 = max(0, Int(roi.minX * Double(aw)))
-        let x1 = min(aw, max(x0 + 1, Int(roi.maxX * Double(aw))))
-        let y0 = max(0, Int(roi.minY * Double(ah)))
-        let y1 = min(ah, max(y0 + 1, Int(roi.maxY * Double(ah))))
-        guard x1 > x0, y1 > y0 else { return FrameMetrics() }
+    // MARK: 统计核心（BGRA 输入）
 
-        let roiW = x1 - x0
-        let roiH = y1 - y0
-        let count = roiW * roiH
+    private func scan(px: UnsafePointer<UInt8>,
+                      bpr: Int,
+                      x0: Int, x1: Int, y0: Int, y1: Int,
+                      step: Int,
+                      config: CDConfig,
+                      fmt: Int32) -> FrameMetrics {
+        let cols = (x1 - x0) / step
+        let rows = (y1 - y0) / step
+        guard cols > 0, rows > 0 else { return FrameMetrics(fmt: fmt) }
+
+        let count = cols * rows
+        let roiW = cols * step
+        let roiH = rows * step
 
         if curGray.count != count { curGray = [UInt8](repeating: 0, count: count) }
         if prevGray.count != count { prevGray = [UInt8](repeating: 0, count: count) }
@@ -130,17 +182,21 @@ final class FrameAnalyzer {
         var fgCount = 0
         var sumX = 0
         var sumY = 0
+        var lumaSum = 0
         var idx = 0
 
-        for y in y0..<y1 {
+        for ry in 0..<rows {
+            let y = y0 + ry * step
             let row = px + y * bpr
-            for x in x0..<x1 {
-                let p = row + x * 4          // BGRA
+            for cx in 0..<cols {
+                let x = x0 + cx * step
+                let p = row + x * 4              // BGRA
                 let b = Int(p[0])
                 let g = Int(p[1])
                 let r = Int(p[2])
                 let gray = UInt8((r * 299 + g * 587 + b * 114) / 1000)
                 curGray[idx] = gray
+                lumaSum += Int(gray)
 
                 if r >= level && g >= level && b >= level { white += 1 }
                 diffSum += abs(Int(gray) - Int(prevGray[idx]))
@@ -151,17 +207,17 @@ final class FrameAnalyzer {
                     let d = abs(Int(gray) - bgv)
                     if d > fgTh {
                         fgCount += 1
-                        sumX += x - x0
-                        sumY += y - y0
+                        sumX += cx * step
+                        sumY += ry * step
                     }
                     // 慢速 EMA（约 1/48 ≈ 0.02）：静止背景缓慢吸收，人物站久了也会被
                     // 吸收成背景，所以「站着不动」不产生假前景；而瞬移只有 1~2 帧，
                     // 在吸收之前就已经被捕获。余数累加保证慢性漂移也能跟上。
                     let acc = Int(bgRem[idx]) + (Int(gray) - bgv)
-                    let step = acc / 48
-                    if step != 0 {
-                        bgGray[idx] = UInt8(clamping: bgv + step)
-                        bgRem[idx] = Int16(acc - step * 48)
+                    let s = acc / 48
+                    if s != 0 {
+                        bgGray[idx] = UInt8(clamping: bgv + s)
+                        bgRem[idx] = Int16(acc - s * 48)
                     } else {
                         bgRem[idx] = Int16(acc)
                     }
@@ -175,14 +231,14 @@ final class FrameAnalyzer {
         }
         if !hasBg { hasBg = true }
 
-        // 3) 质心与位移
+        // 质心与位移
         var fgRatio = 0.0
         var fgShift = 0.0
-        let minFg = max(4, count / 100)   // 少于 1% 像素不算有前景，避免噪声抖动
+        let minFg = max(4, count / 100)   // 少于 1% 采样点不算有前景，避免噪声抖动
         if fgCount >= minFg {
             fgRatio = Double(fgCount) / Double(max(count, 1))
-            let cx = Double(sumX) / Double(fgCount) / Double(roiW)
-            let cy = Double(sumY) / Double(fgCount) / Double(roiH)
+            let cx = Double(sumX) / Double(fgCount) / Double(max(roiW, 1))
+            let cy = Double(sumY) / Double(fgCount) / Double(max(roiH, 1))
             if hasCentroid {
                 let dx = cx - prevCx
                 let dy = cy - prevCy
@@ -193,7 +249,6 @@ final class FrameAnalyzer {
             hasCentroid = true
         }
 
-        // 4) 帧差
         swap(&prevGray, &curGray)
         let whiteRatio = Double(white) / Double(max(count, 1))
         let meanDiff: Double
@@ -203,11 +258,14 @@ final class FrameAnalyzer {
             meanDiff = 0
             hasPrev = true
         }
+        let luma = Double(lumaSum) / Double(max(count, 1))
 
         return FrameMetrics(whiteRatio: whiteRatio,
                             meanDiff: meanDiff,
                             fgRatio: fgRatio,
-                            fgShift: fgShift)
+                            fgShift: fgShift,
+                            luma: luma,
+                            fmt: fmt)
     }
 
     func resetHistory() {
@@ -222,6 +280,7 @@ final class FrameAnalyzer {
         bgRem = [Int16]()
     }
 }
+
 
 // MARK: - 广播处理
 
@@ -387,7 +446,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 audioSpike: audioRecent,
                 score: state.lastScore,
                 reason: state.lastFireReason,
-                audioAlive: audioAlive))
+                audioAlive: audioAlive,
+                luma: m.luma,
+                fmt: Int(m.fmt)))
             if abs(remaining - lastWrittenRemaining) > 0.005 {
                 lastWrittenRemaining = remaining
                 SharedStore.writeRemaining(remaining)
