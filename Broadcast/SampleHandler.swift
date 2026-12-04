@@ -120,7 +120,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 leftChakra: leftPoints,
                 rightChakra: rightPoints,
                 mySide: sideDetected,
-                reason: state.lastFireReason))
+                reason: state.lastFireReason,
+                bufW: CVPixelBufferGetWidth(pixelBuffer),
+                bufH: CVPixelBufferGetHeight(pixelBuffer)))
 
             if abs(remaining - lastWrittenRemaining) > 0.005 {
                 lastWrittenRemaining = remaining
