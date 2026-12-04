@@ -242,6 +242,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
     /// 最近一次音频分析结果，用于指标展示
     private var audioLast = AudioSpikeDetector.Result()
 
+    /// 心跳用：名字固定不变（subcd.alive），notifyd 里只会占一个槽位。
+    /// 千万别把数值拼进通知名做心跳，那样每秒都会新建 name，跑十几分钟就把
+    /// 系统的 name 表撑爆，连系统通知都会一起失效。
+    private var lastAlive: Double = 0
+    /// 主动索取配置的时间戳
+    private var lastConfigAsk: Double = 0
+
     // MARK: 生命周期
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
@@ -257,6 +264,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
         lastFrameTime = CACurrentMediaTime()
         lastPublish = lastFrameTime
         lastWrittenRemaining = -1
+        lastAlive = 0
+        lastConfigAsk = 0
 
         // 配置由主 App 通过 Darwin 通知下发。没有 App Group 权限时本进程
         // 的 UserDefaults 与主 App 完全隔离，轮询本地永远读不到用户在 App
@@ -269,10 +278,22 @@ final class SampleHandler: RPBroadcastSampleHandler {
                     self.state.config = cfg
                     SharedStore.cacheConfig(cfg)
                 }
+            case "hello", "wantcfg":
+                // 主 App 在等我们，让它把配置再推一遍
+                self.requestConfig()
             default:
                 break
             }
         }
+
+        // 告诉主 App「扩展起来了」。主 App 收到后会回推配置。
+        SharedBus.post("hello")
+    }
+
+    /// 主动索取一次配置。扩展可能比主 App 晚启动，那时主 App 早就发过 cfg 了，
+    /// 不主动要就一直在用默认参数——表现就是「怎么调都不生效」。
+    private func requestConfig() {
+        SharedBus.post("wantcfg")
     }
 
     override func broadcastPaused() {}
@@ -359,6 +380,18 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 lastWrittenRemaining = remaining
                 SharedStore.writeRemaining(remaining)
             }
+        }
+
+        // 心跳 2Hz（固定名字，不泄漏 notifyd 槽位）：主 App 靠它判断扩展是否活着。
+        // 没心跳时画中画显示 NO SIG，和「接上了但没触发」的 READY 区分开。
+        if now - lastAlive >= 0.5 {
+            lastAlive = now
+            SharedBus.post("alive")
+        }
+        // 每 3 秒要一次配置，兜住「扩展晚于主 App 启动」的时序问题
+        if now - lastConfigAsk >= 3.0 {
+            lastConfigAsk = now
+            requestConfig()
         }
     }
 }
