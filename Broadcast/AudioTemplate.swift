@@ -48,6 +48,34 @@ final class AudioTemplateMatcher {
 
     var isRecording: Bool { recordLeft > 0 }
 
+    // MARK: 自动学习
+
+    /// 事件时刻的绝对行号（-1 表示没在等）
+    private var pendingEventAt: Int = -1
+    /// 累计推入的行数，单调递增，用来算绝对位置（环形缓冲会回绕）
+    private var totalRows: Int = 0
+    /// 攒下来的候选片段（都已归一化）
+    private var samples: [[Float]] = []
+
+    private static let maxSamples = 8
+    private static let eventBefore = 12
+    private static let eventAfter = 2
+
+    /// 当前攒了几个候选
+    var learnedSamples: Int { samples.count }
+
+    /// 视觉或奥义点判定成一次替身时调用：记下这一刻，几帧后回看这段音频。
+    /// 替身音效和白色烟雾几乎同时出现，前后各留几帧就能把整个声音包进来。
+    func markEvent() {
+        guard pendingEventAt < 0, filled >= 20, !isRecording else { return }
+        pendingEventAt = totalRows - 1
+    }
+
+    func resetLearning() {
+        samples = []
+        pendingEventAt = -1
+    }
+
     init() {
         setup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))
         window = [Float](repeating: 0, count: AudioTemplateMatcher.fftSize)
@@ -205,6 +233,84 @@ final class AudioTemplateMatcher {
             taping.append(contentsOf: row)
             tapingRows += 1
         }
+
+        totalRows += 1
+        if pendingEventAt >= 0 && totalRows - pendingEventAt > AudioTemplateMatcher.eventAfter {
+            if let t = cut(centerRow: pendingEventAt) { consider(t) }
+            pendingEventAt = -1
+        }
+    }
+
+    // MARK: 自动学习内部
+
+    /// 从环形缓冲里按绝对行号切出 15 帧，太安静的直接丢掉。
+    private func cut(centerRow: Int) -> Template? {
+        let bands = AudioTemplateMatcher.bands
+        let frames = AudioTemplateMatcher.templateFrames
+        let start = centerRow - AudioTemplateMatcher.eventBefore
+        guard start >= 0, totalRows - start <= filled else { return nil }
+
+        var flat = [Float](repeating: 0, count: frames * bands)
+        for f in 0..<frames {
+            let abs = start + f
+            if abs >= totalRows { break }
+            let idx = ((abs % AudioTemplateMatcher.ringCapacity)
+                       + AudioTemplateMatcher.ringCapacity) % AudioTemplateMatcher.ringCapacity
+            for b in 0..<bands { flat[f * bands + b] = ring[idx * bands + b] }
+        }
+
+        var sum: Float = 0
+        for v in flat { sum += v }
+        guard sum / Float(flat.count) > 0.12 else { return nil }   // 纯环境底噪不要
+
+        return Template(bands: bands, frames: frames, data: normalize(flat))
+    }
+
+    /// 收一个候选；凑够 3 个彼此相似的就把它们的中位数定成模板。
+    private func consider(_ t: Template) {
+        samples.append(t.data)
+        if samples.count > AudioTemplateMatcher.maxSamples { samples.removeFirst() }
+        SharedBus.post("learn", String(samples.count))
+
+        guard samples.count >= 3 else { return }
+
+        // 找出最“合群”的那个当参照，它的同伙才算同一类声音
+        var bestIdx = 0
+        var bestScore = -Double.greatestFiniteMagnitude
+        for i in 0..<samples.count {
+            var s: Double = 0
+            for j in 0..<samples.count where j != i { s += dot(samples[i], samples[j]) }
+            if s > bestScore { bestScore = s; bestIdx = i }
+        }
+        var group: [[Float]] = []
+        for i in 0..<samples.count where dot(samples[bestIdx], samples[i]) >= 0.55 {
+            group.append(samples[i])
+        }
+        guard group.count >= 3 else { return }
+
+        let bands = AudioTemplateMatcher.bands
+        let frames = AudioTemplateMatcher.templateFrames
+        var merged = [Float](repeating: 0, count: frames * bands)
+        for i in 0..<merged.count {
+            var col = group.map { $0[i] }
+            col.sort()
+            merged[i] = col[col.count / 2]
+        }
+
+        let learned = Template(bands: bands, frames: frames, data: normalize(merged))
+        template = learned
+        SharedStore.saveTemplate(learned)
+        samples = []
+        SharedBus.post("learn", "0")
+        SharedBus.post("autolearn")
+    }
+
+    /// 相关系数（两个向量都已零均值单位方差，点积除以长度即可）
+    private func dot(_ a: [Float], _ b: [Float]) -> Double {
+        guard a.count == b.count, !a.isEmpty else { return 0 }
+        var s: Double = 0
+        for i in 0..<a.count { s += Double(a[i] * b[i]) }
+        return max(0, min(1, s / Double(a.count)))
     }
 
     /// 最近一屏与模板的最大相似度（0..1）。0 表示读不出（没模板/帧不够）。
