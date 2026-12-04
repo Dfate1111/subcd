@@ -43,14 +43,15 @@ final class PiPFrameRenderer {
                  remaining: Double,
                  cdSeconds: Double,
                  connected: Bool = true,
-                 score: Double = 0) {
+                 score: Double = 0,
+                 tick: Int = 0) {
         var pbOut: CVPixelBuffer?
         guard CVPixelBufferCreate(kCFAllocatorDefault, w, h,
                                   kCVPixelFormatType_32BGRA,
                                   pbAttrs, &pbOut) == kCVReturnSuccess,
               let pb = pbOut else { return }
 
-        draw(into: pb, remaining: remaining, cdSeconds: cdSeconds, connected: connected, score: score)
+        draw(into: pb, remaining: remaining, cdSeconds: cdSeconds, connected: connected, score: score, tick: tick)
 
         if format == nil {
             var f: CMFormatDescription?
@@ -87,8 +88,16 @@ final class PiPFrameRenderer {
         layer.enqueue(sb)
     }
 
+    /// 时间戳格式化器只建一次：draw 是 10fps 在跑，每帧 new 一个
+    /// DateFormatter 是明显的浪费。
+    static let stampFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
     private func draw(into pb: CVPixelBuffer, remaining: Double, cdSeconds: Double,
-                      connected: Bool, score: Double) {
+                      connected: Bool, score: Double, tick: Int) {
         CVPixelBufferLockBaseAddress(pb, [])
         defer { CVPixelBufferUnlockBaseAddress(pb, []) }
 
@@ -175,6 +184,17 @@ final class PiPFrameRenderer {
             let ss = sub.size()
             sub.draw(at: CGPoint(x: (CGFloat(w) - ss.width) / 2, y: top + size.height + 2))
         }
+
+        // 右下角时间戳 + 帧序号：这是判断「画面到底有没有在刷新」的唯一可靠
+        // 依据。时间不跳 = 渲染或保活出了问题；时间跳而数字不动 = 问题在数据
+        // 链路。没有这一行，这两种情况在游戏里长得一模一样。
+        let label = NSAttributedString(
+            string: "\(PiPFrameRenderer.stampFormatter.string(from: Date())) #\(tick)",
+            attributes: [.font: UIFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium),
+                         .foregroundColor: UIColor.white.withAlphaComponent(0.42)])
+        let ls = label.size()
+        label.draw(at: CGPoint(x: CGFloat(w) - ls.width - 9, y: CGFloat(h) - ls.height - 5))
+
         UIGraphicsPopContext()
     }
 }
@@ -192,6 +212,9 @@ final class PiPHost: NSObject, ObservableObject {
     private var ticker: Timer?
 
     private var currentRemaining: Double = 0
+    /// 已推给小窗的帧数，画在画面右下角。只看数字动没动，分不清「渲染停了」
+    /// 和「数据没来」，这个计数把它们分开。
+    private(set) var sentFrames = 0
     private var score: Double = 0
     /// 倒计时锚点：收到一次「还剩 N 秒」就记下时刻，之后本地按时间自己走。
     /// 不靠 10fps 的推送喂数值——推送 5Hz 而画面 10fps，直接显示会把倒计时
@@ -200,45 +223,58 @@ final class PiPHost: NSObject, ObservableObject {
     private var anchorValue: Double = 0
     private var cdSeconds: Double = CDMath.defaultCD
     private var connected = false
-    private var attached = false
 
     // MARK: 装配
 
     /// 把内联的 displayLayer 贴到某个宿主视图上（PiP 需要有一个 inline 起点）。
     func attach(to view: UIView) {
-        guard !attached else { return }
-        attached = true
+        // SwiftUI 会重建承载视图（旋转、列表重排、状态刷新都可能触发），
+        // 而 displayLayer 只有一个。换宿主时必须把 layer 挪过去，
+        // 否则新视图是空的、旧视图已销毁，预览区看着就是一块黑。
+        if displayLayer.superlayer !== view.layer {
+            displayLayer.removeFromSuperlayer()
+            displayLayer.frame = view.bounds
+            displayLayer.videoGravity = .resizeAspect
+            displayLayer.backgroundColor = UIColor.black.cgColor
+            view.layer.addSublayer(displayLayer)
+        }
 
-        displayLayer.frame = CGRect(x: 16, y: 16, width: 160, height: 90)
-        displayLayer.videoGravity = .resizeAspect
-        displayLayer.backgroundColor = UIColor.black.cgColor
-        view.layer.addSublayer(displayLayer)
+        if pipController == nil {
+            let source = AVPictureInPictureController.ContentSource(
+                sampleBufferDisplayLayer: displayLayer,
+                playbackDelegate: self)
+            let controller = AVPictureInPictureController(contentSource: source)
+            controller.delegate = self
+            controller.canStartPictureInPictureAutomaticallyFromInline = true
+            pipController = controller
+        }
 
-        let source = AVPictureInPictureController.ContentSource(
-            sampleBufferDisplayLayer: displayLayer,
-            playbackDelegate: self)
+        startTicker()
+    }
 
-        let controller = AVPictureInPictureController(contentSource: source)
-        controller.delegate = self
-        controller.canStartPictureInPictureAutomaticallyFromInline = true
-        pipController = controller
+    /// 10fps 持续供帧。用 Timer + 手动加 .common，而不是 scheduledTimer：
+    /// 后者会先被塞进 default mode，再 add 一次 common，同一个 timer 挂两个
+    /// mode 的行为没有文档保证。
+    private func startTicker() {
+        guard ticker == nil else { return }
 
-        renderer.enqueue(into: displayLayer, remaining: 0, cdSeconds: cdSeconds)
+        renderer.enqueue(into: displayLayer, remaining: 0, cdSeconds: cdSeconds, tick: 0)
 
-        // 10fps 持续供帧，顺便刷新数据
-        ticker?.invalidate()
-        ticker = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
             guard let self else { return }
-            // 锚点递减：收到触发时记的时刻和秒数，之后自己跑，不再读任何缓存。
+            // 锚点递减：触发时刻记下「还剩几秒」，之后自己跑，不再读任何缓存。
             let elapsed = Date().timeIntervalSince(self.anchorTime)
             self.currentRemaining = max(0, self.anchorValue - elapsed)
+            self.sentFrames += 1
             self.renderer.enqueue(into: self.displayLayer,
                                   remaining: self.currentRemaining,
                                   cdSeconds: self.cdSeconds,
                                   connected: self.connected,
-                                  score: self.score)
+                                  score: self.score,
+                                  tick: self.sentFrames)
         }
-        RunLoop.main.add(ticker!, forMode: .common)
+        RunLoop.main.add(t, forMode: .common)
+        ticker = t
     }
 
     /// 扩展检测到替身时由外部注入「还剩几秒」。只在数值真的变了时重置锚点，
