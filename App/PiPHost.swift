@@ -44,14 +44,15 @@ final class PiPFrameRenderer {
                  cdSeconds: Double,
                  connected: Bool = true,
                  score: Double = 0,
-                 tick: Int = 0) {
+                 tick: Int = 0,
+                 debug: String = "") {
         var pbOut: CVPixelBuffer?
         guard CVPixelBufferCreate(kCFAllocatorDefault, w, h,
                                   kCVPixelFormatType_32BGRA,
                                   pbAttrs, &pbOut) == kCVReturnSuccess,
               let pb = pbOut else { return }
 
-        draw(into: pb, remaining: remaining, cdSeconds: cdSeconds, connected: connected, score: score, tick: tick)
+        draw(into: pb, remaining: remaining, cdSeconds: cdSeconds, connected: connected, score: score, tick: tick, debug: debug)
 
         if format == nil {
             var f: CMFormatDescription?
@@ -97,7 +98,7 @@ final class PiPFrameRenderer {
     }()
 
     private func draw(into pb: CVPixelBuffer, remaining: Double, cdSeconds: Double,
-                      connected: Bool, score: Double, tick: Int) {
+                      connected: Bool, score: Double, tick: Int, debug: String) {
         CVPixelBufferLockBaseAddress(pb, [])
         defer { CVPixelBufferUnlockBaseAddress(pb, []) }
 
@@ -195,6 +196,17 @@ final class PiPFrameRenderer {
         let ls = label.size()
         label.draw(at: CGPoint(x: CGFloat(w) - ls.width - 9, y: CGFloat(h) - ls.height - 5))
 
+        // 左下角：渲染器真正收到的原始数值。a=锚点秒数 c=本帧算出的剩余
+        // n=setRemaining 被调用的次数。画面显示 READY 时看这一行就知道是
+        // 「没人推数据」还是「推了但锚点没记住」。
+        if !debug.isEmpty {
+            let dbg = NSAttributedString(
+                string: debug,
+                attributes: [.font: UIFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
+                             .foregroundColor: UIColor.white.withAlphaComponent(0.42)])
+            dbg.draw(at: CGPoint(x: 8, y: CGFloat(h) - dbg.size().height - 5))
+        }
+
         UIGraphicsPopContext()
     }
 }
@@ -215,6 +227,8 @@ final class PiPHost: NSObject, ObservableObject {
     /// 已推给小窗的帧数，画在画面右下角。只看数字动没动，分不清「渲染停了」
     /// 和「数据没来」，这个计数把它们分开。
     private(set) var sentFrames = 0
+    /// setRemaining 被调用的次数，画在左下角。
+    private var pushCount = 0
     private var score: Double = 0
     /// 倒计时锚点：收到一次「还剩 N 秒」就记下时刻，之后本地按时间自己走。
     /// 不靠 10fps 的推送喂数值——推送 5Hz 而画面 10fps，直接显示会把倒计时
@@ -278,12 +292,14 @@ final class PiPHost: NSObject, ObservableObject {
             let elapsed = Date().timeIntervalSince(self.anchorTime)
             self.currentRemaining = max(0, self.anchorValue - elapsed)
             self.sentFrames += 1
+            let dbg = String(format: "a%.1f c%.1f n%d", self.anchorValue, self.currentRemaining, self.pushCount)
             self.renderer.enqueue(into: self.displayLayer,
                                   remaining: self.currentRemaining,
                                   cdSeconds: self.cdSeconds,
                                   connected: self.connected,
                                   score: self.score,
-                                  tick: self.sentFrames)
+                                  tick: self.sentFrames,
+                                  debug: dbg)
         }
         RunLoop.main.add(t, forMode: .common)
         ticker = t
@@ -292,18 +308,13 @@ final class PiPHost: NSObject, ObservableObject {
     /// 扩展检测到替身时由外部注入「还剩几秒」。只在数值真的变了时重置锚点，
     /// 否则每 0.2 秒一次的推送会把倒计时钉死在起点。
     func setRemaining(_ v: Double) {
-        let now = Date()
-        if v > 0.001 {
-            let projected = max(0, anchorValue - now.timeIntervalSince(anchorTime))
-            // 新触发（跳回接近满 CD）或明显偏离，才认作新的一次
-            if projected <= 0.001 || abs(v - projected) > 0.6 {
-                anchorValue = v
-                anchorTime = now
-            }
-        } else {
-            anchorValue = 0
-            anchorTime = now
-        }
+        pushCount += 1
+        // 扩展以 5Hz 推来真实剩余秒数，直接认它为准。
+        // 原来那套「本地递减跑偏超过 0.6 秒才重置锚点」的判据，在推送值稳定、
+        // 本地锚点又没被记住时会一直不重置，倒计时就永远停在 0。
+        // 10fps 的 ticker 在这个锚点之间做线性递减，视觉上足够平滑。
+        anchorValue = max(0, v)
+        anchorTime = Date()
     }
 
     func setConnected(_ on: Bool) {
