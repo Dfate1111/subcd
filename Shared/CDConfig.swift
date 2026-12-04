@@ -133,6 +133,15 @@ struct CDConfig: Codable, Equatable {
     /// 一排几个点
     var chakraCount: Int = 4
 
+    // ── 通道 7：替身音效模板 ──
+
+    /// 录一次替身音效，之后按频谱形状认它。这是唯一能回答「这是不是替身」
+    /// 而不是「有没有动静」的一路——代价是要先录模板。
+    var useTemplate: Bool = false
+
+    /// 相似度门槛。0.82 是归一化互相关的常用档；误报多就上调到 0.88。
+    var templateMinScore: Double = 0.82
+
     // ── ROI（归一化） ──
 
     var roiX: Double = Double(CDMath.defaultROI.minX)
@@ -159,6 +168,7 @@ struct CDConfig: Codable, Equatable {
         case wWhite, wDiff, wFg, wShift, wAudio, whiteFrames
         case useChakra, chakraX, chakraY, chakraW, chakraH
         case chakraLevel, chakraLitRatio, chakraCount
+        case useTemplate, templateMinScore
         case fireLevel, instantLevel, audioSoloLevel
         case roiX, roiY, roiW, roiH
     }
@@ -198,6 +208,8 @@ struct CDConfig: Codable, Equatable {
         chakraLevel = try c.decodeIfPresent(Int.self, forKey: .chakraLevel) ?? d.chakraLevel
         chakraLitRatio = try c.decodeIfPresent(Double.self, forKey: .chakraLitRatio) ?? d.chakraLitRatio
         chakraCount = try c.decodeIfPresent(Int.self, forKey: .chakraCount) ?? d.chakraCount
+        useTemplate = try c.decodeIfPresent(Bool.self, forKey: .useTemplate) ?? d.useTemplate
+        templateMinScore = try c.decodeIfPresent(Double.self, forKey: .templateMinScore) ?? d.templateMinScore
         roiX = try c.decodeIfPresent(Double.self, forKey: .roiX) ?? d.roiX
         roiY = try c.decodeIfPresent(Double.self, forKey: .roiY) ?? d.roiY
         roiW = try c.decodeIfPresent(Double.self, forKey: .roiW) ?? d.roiW
@@ -296,7 +308,8 @@ struct SubstituteCDState {
     @discardableResult
     mutating func update(_ s: ChannelSignals,
                          health: ChannelHealth = ChannelHealth(),
-                         chakra: Int = -1) -> Double {
+                         chakra: Int = -1,
+                         templateHit: Bool = false) -> Double {
         let frame = 1.0 / max(fps, 1.0)
         let cfg = config
         lastSignals = s
@@ -351,6 +364,11 @@ struct SubstituteCDState {
         let audioOnly = cfg.audioSoloTrigger && vAudio >= 1 && score >= cfg.audioSoloLevel
         let passed = audioOnly || (whitePresent && score >= cfg.fireLevel)
 
+        // 4b) 替身音效命中：只有「当前没有在计时」才算新事件。
+        //     已经在冷却里说明这次多半是自己放的、或者是对手刚才那一下的尾音，
+        //     重复开表会把对手真正的 CD 顶掉。
+        let templateFire = cfg.useTemplate && templateHit && remaining < 0.5
+
         // 4) 奥义点：确定性最高的一路。替身固定扣 1 点，奥义扣 4 点。
         //    只要读到「恰好少 1 点」，就不必等视觉通道投票，当帧直接开表。
         //    少 2 点以上不认——那是放奥义或被连招打到，不是替身。
@@ -379,6 +397,13 @@ struct SubstituteCDState {
                 fire = true
                 reason = dominantChannel()
             }
+        }
+
+        // 音效命中不受帧数确认约束（声音本身就是瞬时事件），但受 remaining 门控，
+        // 所以放在上面的分支之后单独判，不跟视觉投票抢优先级。
+        if templateFire && !fire {
+            fire = true
+            reason = "T"
         }
 
         if fire {
@@ -506,6 +531,8 @@ enum SharedStore {
         var fmt: Int = 0
         /// 奥义点读数（0..chakraCount），-1 表示没读到
         var chakra: Int = -1
+        /// 音效模板相似度 0..1
+        var templateScore: Double = 0
     }
 
     static func writeMetrics(_ m: Metrics) {
