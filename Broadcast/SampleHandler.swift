@@ -414,6 +414,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var templateScore: Double = 0
     private var lastTemplateHit: CFTimeInterval = -.greatestFiniteMagnitude
     private var capturing = false
+
+    /// 左右两侧奥义点校准：窗口结束时间（0 表示没在校准）与上一次读数
+    private var sideCalibUntil: CFTimeInterval = 0
+    private var calibLastLeft: Int = -1
+    private var calibLastRight: Int = -1
     private var state = SubstituteCDState(config: SharedStore.loadConfig())
 
     private var lastFrameTime = CACurrentMediaTime()
@@ -492,9 +497,42 @@ final class SampleHandler: RPBroadcastSampleHandler {
             matcher.startRecording()
         case "recping":
             if !matcher.isRecording { capturing = false }
+        case "sidecalib":
+            // 主 App 点了「自动识别我方」：开 12 秒对比窗口。
+            // 这期间玩家自己放一次替身，减 1 的那一侧就是我方。
+            sideCalibUntil = CACurrentMediaTime() + 12
+            calibLastLeft = -1
+            calibLastRight = -1
+            SharedBus.post("sidelisten")
         default:
             break
         }
+    }
+
+    /// 观察两侧点数，谁先减 1 谁就是我方，立刻把结果报给主 App。
+    ///
+    /// 之所以能这么判：替身固定扣自己 1 点，对手放替身只会动对手那侧。
+    /// 所以校准期间让玩家放一次替身就够了，不需要任何界面识别的猜测。
+    private func calibrateSideIfNeeded(left: Int, right: Int) {
+        guard sideCalibUntil > 0 else { return }
+        let now = CACurrentMediaTime()
+        if now > sideCalibUntil {
+            sideCalibUntil = 0
+            SharedBus.post("sidefail")
+            return
+        }
+        if calibLastLeft >= 0, left == calibLastLeft - 1 {
+            sideCalibUntil = 0
+            SharedBus.post("side", "0")
+            return
+        }
+        if calibLastRight >= 0, right == calibLastRight - 1 {
+            sideCalibUntil = 0
+            SharedBus.post("side", "1")
+            return
+        }
+        if left >= 0 { calibLastLeft = left }
+        if right >= 0 { calibLastRight = right }
     }
 
     /// 主动索取一次配置。扩展可能比主 App 晚启动，那时主 App 早就发过 cfg 了，
@@ -584,7 +622,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
                                      audioSpike: audioRecent)
 
         let health = ChannelHealth(audio: audioAlive, video: true)
-        let chakra = ChakraScanner.points(pixelBuffer, config: cfg)
+
+        // 两侧都读——校准流程要靠对比两侧才知道哪个是我方。单次只多花 4 个采样块。
+        let leftPoints = ChakraScanner.points(pixelBuffer, side: 0, config: cfg)
+        let rightPoints = ChakraScanner.points(pixelBuffer, side: 1, config: cfg)
+        calibrateSideIfNeeded(left: leftPoints, right: rightPoints)
+        let chakra = (cfg.chakraSide == 1) ? rightPoints : leftPoints
+
         let before = state.triggerCount
         let templateHit = cfg.useTemplate
             && (now - lastTemplateHit) <= 0.25
