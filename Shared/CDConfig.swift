@@ -338,17 +338,14 @@ enum SharedStore {
     /// 有 App Group capability 时填这里，与 project.yml 里的一致
     static let groupID = "group.com.example.subcd"
 
-    /// 探针检测：无 entitlement 时 UserDefaults(suiteName:) 仍返回对象，
-    /// 但写入不落盘。必须写一次读一次才能确认真的可用。
-    private static let groupDefaults: UserDefaults? = {
-        guard let d = UserDefaults(suiteName: groupID) else { return nil }
-        d.set(1, forKey: "subcd.probe")
-        guard d.integer(forKey: "subcd.probe") == 1 else { return nil }
-        d.removeObject(forKey: "subcd.probe")
-        return d
-    }()
-
-    static var groupAvailable: Bool { groupDefaults != nil }
+    /// 探针法在这里是失效的：没有 App Groups entitlement 时
+    /// `UserDefaults(suiteName:)` 并不返回 nil，它会给一个落在本进程容器里的
+    /// 「假 group」，写进去读回来都成功，探针根本区分不出来。
+    /// 后果是主 App 每 0.5 秒 pull 一次，从那个空 suite 读出 0，把扩展推过来的
+    /// 真值覆盖掉——画中画就永远显示 READY，而这看起来跟「检测没触发」一模一样。
+    /// 所以这里直接认定没有 App Group，跨进程一律走 Darwin 通知 + 本地 TCP，
+    /// 配置与状态只在本进程的 standard 里留一份缓存。
+    static var groupAvailable: Bool { false }
 
     static let remainingKey = "subcd.remaining"     // Double
     static let configKey = "subcd.config"           // Data(JSON)
@@ -366,7 +363,7 @@ enum SharedStore {
     static let reasonKey = "subcd.reason"
     static let audioAliveKey = "subcd.audioAlive"
 
-    static var defaults: UserDefaults { groupDefaults ?? .standard }
+    static var defaults: UserDefaults { .standard }
 
     // MARK: 配置
 
