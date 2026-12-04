@@ -204,6 +204,8 @@ struct SubstituteCDState {
     private(set) var lastSignals = ChannelSignals()
     private(set) var lastScore: Double = 0
     private(set) var lastInstant: Bool = false
+    /// 当前画面被判为「纯静态白屏」（多半是 SubCD 自己的界面或加载页），此时分数归零
+    private(set) var isStaticWhite: Bool = false
     private(set) var lastFireReason: String = ""
     private(set) var triggerCount: Int = 0
 
@@ -233,6 +235,7 @@ struct SubstituteCDState {
         remaining = 0; lockLeft = 0; warmLeft = 0; hits = 0
         lastSignals = ChannelSignals()
         lastScore = 0; lastInstant = false
+        isStaticWhite = false
         vWhite = 0; vDiff = 0; vFg = 0; vShift = 0; vAudio = 0
     }
 
@@ -267,7 +270,14 @@ struct SubstituteCDState {
             live += cfg.wAudio
         }
         let nominal = max(cfg.nominalWeight, 0.001)
-        let score = live > 0.001 ? raw * (nominal / live) : 0
+        var score = live > 0.001 ? raw * (nominal / live) : 0
+
+        // 纯静态白屏不算：SubCD 自己的白色界面、加载页、纯白过场都会让白亮通道
+        // 满值。整块白 + 帧差为零是这类画面的指纹——真替身哪怕在雪地，也会带着
+        // 位移和色彩抖动，不会两帧之间一点变化都没有。
+        isStaticWhite = (s.whiteRatio > 0.92 && s.meanDiff < 0.002)
+        if isStaticWhite { score = 0 }
+
         lastScore = score
         lastInstant = score >= cfg.instantLevel
 
