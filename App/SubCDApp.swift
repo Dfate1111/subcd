@@ -64,36 +64,47 @@ final class BusBridge: ObservableObject {
             extensionPresent = items.contains { $0.pathExtension == "appex" }
         }
 
-        SharedBus.listen { [weak self] kind, payload in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                switch kind {
-                case "remain":
-                    self.remaining = Double(payload) ?? 0
-                    self.markAlive()
-                case "metrics":
-                    if let m = SharedBus.metrics(fromPayload: payload) {
-                        self.metrics = m
-                    }
-                    self.markAlive()
-                case "active":
-                    self.active = payload == "1"
-                    if payload == "1" { self.markAlive() }
-                case "alive":
-                    self.active = true
-                    self.markAlive()
-                case "hello", "wantcfg":
-                    // 扩展起来了 / 在要配置：立刻把当前配置推过去。
-                    // 扩展往往比主 App 晚启动，不主动回推它就一直用默认参数。
-                    if let cfg = ConfigRelay.current {
-                        SharedBus.postConfig(cfg)
-                    }
-                case "cfg":
-                    break
-                default:
-                    break
-                }
+        // 本端监听 appListen 给扩展连，本端发往扩展的 extListen。
+        BusRoute.peerPort = BusRoute.extListen
+        BusTCP.startServer(port: BusRoute.appListen) { line in
+            guard let (kind, payload) = SharedBus.split(line: line) else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.handle(kind, payload)
             }
+        }
+
+        SharedBus.listen { [weak self] kind, payload in
+            DispatchQueue.main.async { self?.handle(kind, payload) }
+        }
+    }
+
+    /// Darwin 通知与本地 TCP 两条腿都汇到这里，谁先到就认谁。
+    private func handle(_ kind: String, _ payload: String) {
+        switch kind {
+        case "remain":
+            remaining = Double(payload) ?? 0
+            markAlive()
+        case "metrics":
+            if let m = SharedBus.metrics(fromPayload: payload) {
+                metrics = m
+            }
+            markAlive()
+        case "active":
+            active = payload == "1"
+            if payload == "1" { markAlive() }
+        case "alive":
+            active = true
+            markAlive()
+        case "hello", "wantcfg":
+            // 扩展起来了 / 在要配置：立刻把当前配置推过去。
+            // 扩展往往比主 App 晚启动，不主动回推它就一直用默认参数。
+            if let cfg = ConfigRelay.current {
+                SharedBus.postConfig(cfg)
+            }
+        case "cfg":
+            break
+        default:
+            break
         }
     }
 
