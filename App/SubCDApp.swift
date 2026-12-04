@@ -190,6 +190,17 @@ struct ContentView: View {
                                 .foregroundStyle(bus.connected ? .green : .secondary)
                         }
                     }
+                    // 帧计数：这块黑框里到底有没有在刷新，只有这个数字说了算。
+                    // 数字不动 = 渲染器或保活出了问题；数字在涨而秒数不动 =
+                    // 渲染正常，问题在数据链路。
+                    HStack {
+                        Text("画面刷新")
+                        Spacer()
+                        Text("帧 #\(pip.sentFrames)")
+                            .monospacedDigit()
+                            .foregroundStyle(pip.sentFrames > 0 ? .secondary : .red)
+                    }
+                    .font(.caption)
                 } header: {
                     Text("预览")
                 }
