@@ -53,7 +53,7 @@ struct CDConfig: Codable, Equatable {
     var lockSeconds: Double = 1.0
 
     /// 连续多少帧过线才确认
-    var framesToTrigger: Int = 2
+    var framesToTrigger: Int = 6
 
     /// 开始采集后的预热秒数：这段内不触发，留给背景模型建立（开局加载动画很亮）
     var warmupSeconds: Double = 1.5
@@ -97,6 +97,11 @@ struct CDConfig: Codable, Equatable {
     var wShift: Double = 1.0
     var wAudio: Double = 1.2
 
+    /// 白亮跃升需要连续满足的帧数。
+    /// 刀光、暴击白闪、冲击波都是一两帧的尖峰；替身烟团会连成 0.3 秒以上。
+    /// 这一条比调门槛数值更管用——把门槛往上调，真替身也会一起漏掉。
+    var whiteFrames: Int = 5
+
     /// 触发所需融合分数。默认 2.6 ≈ 白烟满分(2.0) + 任意一路及格。
     var fireLevel: Double = 2.6
 
@@ -130,7 +135,7 @@ struct CDConfig: Codable, Equatable {
         case whiteLevel, whiteRatioMin, meanDiffMin
         case fgPixelThreshold, fgRatioMin, fgShiftMin
         case useAudio, audioSpikeDb, audioFloorDb, audioBandRatioMin, audioSoloTrigger
-        case wWhite, wDiff, wFg, wShift, wAudio
+        case wWhite, wDiff, wFg, wShift, wAudio, whiteFrames
         case fireLevel, instantLevel, audioSoloLevel
         case roiX, roiY, roiW, roiH
     }
@@ -141,6 +146,7 @@ struct CDConfig: Codable, Equatable {
         cdSeconds   = try c.decodeIfPresent(Double.self, forKey: .cdSeconds) ?? d.cdSeconds
         lockSeconds = try c.decodeIfPresent(Double.self, forKey: .lockSeconds) ?? d.lockSeconds
         framesToTrigger = try c.decodeIfPresent(Int.self, forKey: .framesToTrigger) ?? d.framesToTrigger
+        whiteFrames = try c.decodeIfPresent(Int.self, forKey: .whiteFrames) ?? d.whiteFrames
         warmupSeconds = try c.decodeIfPresent(Double.self, forKey: .warmupSeconds) ?? d.warmupSeconds
         whiteLevel  = try c.decodeIfPresent(Int.self, forKey: .whiteLevel) ?? d.whiteLevel
         whiteRatioMin = try c.decodeIfPresent(Double.self, forKey: .whiteRatioMin) ?? d.whiteRatioMin
@@ -228,6 +234,8 @@ struct SubstituteCDState {
     /// 减去基线只看跃升量，才抓得住「突然冒出一团白烟」这个本体特征。
     private var whiteBase: Double = -1
     private var fgBase: Double = -1
+    /// 白亮跃升连续满足的帧数。刀光只顶一两帧，烟团顶十几帧。
+    private var whiteStreak: Int = 0
 
     init(config: CDConfig = CDConfig(), fps: Double = 60) {
         self.config = config
@@ -246,7 +254,7 @@ struct SubstituteCDState {
         lastScore = 0; lastInstant = false
         isStaticWhite = false
         vWhite = 0; vDiff = 0; vFg = 0; vShift = 0; vAudio = 0
-        whiteBase = -1; fgBase = -1
+        whiteBase = -1; fgBase = -1; whiteStreak = 0
     }
 
     /// 喂一帧，返回剩余 CD（秒）。
@@ -293,14 +301,17 @@ struct SubstituteCDState {
         isStaticWhite = (s.whiteRatio > 0.92 && s.meanDiff < 0.002)
         if isStaticWhite { score = 0 }
 
-        lastScore = score
-        lastInstant = score >= cfg.instantLevel
-
         // 3) 三条触发路径
-        //    替身必有白烟。白亮通道不在场时画面再热闹也不开表——普通攻击、
-        //    走位、放个小技能都能把帧差和位移顶满，只有白烟能把白亮跃升顶满。
-        //    这一条是「随便攻击两下就重置」的直接解药。
-        let whitePresent = vWhite >= 0.35
+        //    替身必有白烟，而且烟团是「持续」的：刀光、暴击白闪、冲击波只有
+        //    一两帧，烟团能顶十几帧。所以这里既要求白亮在场，也要求它连续在场。
+        //    光调门槛数值挡不住攻击——攻击白光的跃升本来就跟烟团一样高。
+        if vWhite >= 0.35 { whiteStreak += 1 } else { whiteStreak = 0 }
+        let whitePresent = whiteStreak >= cfg.whiteFrames
+
+        lastScore = score
+        // 单帧即触发也必须有白亮底子，否则连打的白闪照样能瞬间开表
+        lastInstant = score >= cfg.instantLevel && whiteStreak >= 2
+
         let audioOnly = cfg.audioSoloTrigger && vAudio >= 1 && score >= cfg.audioSoloLevel
         let passed = audioOnly || (whitePresent && score >= cfg.fireLevel)
 
