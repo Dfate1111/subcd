@@ -552,7 +552,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
                                      audioSpike: audioRecent)
 
         let health = ChannelHealth(audio: audioAlive, video: true)
-        let remaining = state.update(signals, health: health)
+        let chakra = ChakraScanner.points(pixelBuffer, config: cfg)
+        let remaining = state.update(signals, health: health, chakra: chakra)
 
         // 5Hz 发布。每条指标都是一次跨进程通知，10Hz 会让 60fps 的采集线程
         // 平白多出一倍 IPC；数字显示 5Hz 已经够跟手。
@@ -570,7 +571,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 reason: state.lastFireReason,
                 audioAlive: audioAlive,
                 luma: m.luma,
-                fmt: Int(m.fmt)))
+                fmt: Int(m.fmt),
+                chakra: state.chakraPoints))
             if abs(remaining - lastWrittenRemaining) > 0.005 {
                 lastWrittenRemaining = remaining
                 SharedStore.writeRemaining(remaining)
