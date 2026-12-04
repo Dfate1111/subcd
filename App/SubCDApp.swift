@@ -161,6 +161,7 @@ struct ContentView: View {
     @State private var showVisual = false
     @State private var showFusion = false
     @State private var showAudio = false
+    @State private var showChakra = false
 
     private var extensionID: String {
         (Bundle.main.bundleIdentifier ?? "com.example.SubCD") + ".Broadcast"
@@ -408,6 +409,54 @@ struct ContentView: View {
                         .font(.caption2)
                 }
 
+                // ── 奥义点通道（确定性信号，优先级最高） ──
+                Section {
+                    DisclosureGroup("奥义点", isExpanded: $showChakra) {
+                        Toggle("启用奥义点通道", isOn: Binding(
+                            get: { config.useChakra },
+                            set: { config.useChakra = $0; save() }))
+
+                        Text("读数：\(metrics.chakra >= 0 ? "\(metrics.chakra) / \(config.chakraCount)" : "未读到")")
+                            .font(.subheadline)
+                            .foregroundColor(metrics.chakra >= 0 ? .green : .orange)
+
+                        sliderRow("框 X", value: Binding(
+                            get: { config.chakraX },
+                            set: { config.chakraX = $0; save() }),
+                            range: 0...0.95, step: 0.01, fmt: "%.2f")
+
+                        sliderRow("框 Y", value: Binding(
+                            get: { config.chakraY },
+                            set: { config.chakraY = $0; save() }),
+                            range: 0...0.95, step: 0.01, fmt: "%.2f")
+
+                        sliderRow("框宽", value: Binding(
+                            get: { config.chakraW },
+                            set: { config.chakraW = $0; save() }),
+                            range: 0.05...0.95, step: 0.01, fmt: "%.2f")
+
+                        sliderRow("框高", value: Binding(
+                            get: { config.chakraH },
+                            set: { config.chakraH = $0; save() }),
+                            range: 0.01...0.30, step: 0.01, fmt: "%.2f")
+
+                        sliderRow("点亮度门槛", value: Binding(
+                            get: { Double(config.chakraLevel) },
+                            set: { config.chakraLevel = Int($0); save() }),
+                            range: 80...250, step: 5, fmt: "%.0f")
+
+                        sliderRow("点内亮像素占比", value: Binding(
+                            get: { config.chakraLitRatio },
+                            set: { config.chakraLitRatio = $0; save() }),
+                            range: 0.05...0.70, step: 0.01, fmt: "%.2f")
+                    }
+                } header: {
+                    Text("7 · 奥义点通道")
+                } footer: {
+                    Text("替身固定扣 1 点、奥义扣 4 点，所以「恰好少 1 点」几乎等于对面用了替身。这是确定性信号，一旦读到就不等视觉投票，当帧开表。框要对准对方的奥义点那一排；读数应稳稳显示 3 / 4 或 4 / 4，跳动说明框偏了或门槛太低。")
+                        .font(.caption2)
+                }
+
                 // ── 实时指标（调参时看这里） ──
                 Section {
                     metricRow("白亮占比", value: String(format: "%.4f", metrics.white),
@@ -450,7 +499,9 @@ struct ContentView: View {
                     }
 
                     if !metrics.reason.isEmpty {
-                        metricRow("上次触发", value: channelName(metrics.reason), hot: true)
+                        metricRow("奥义点", value: metrics.chakra >= 0 ? "\(metrics.chakra) / \(config.chakraCount)" : "未读到",
+                              hot: metrics.chakra >= 0)
+                    metricRow("上次触发", value: channelName(metrics.reason), hot: true)
                     }
                 } header: {
                     Text("实时")
@@ -488,7 +539,7 @@ struct ContentView: View {
     private func channelName(_ code: String) -> String {
         let instant = code.hasPrefix("!")
         let body = instant ? String(code.dropFirst()) : code
-        let names = ["W": "白亮", "D": "帧差", "F": "前景", "S": "位移", "A": "音频"]
+        let names = ["W": "白亮", "D": "帧差", "F": "前景", "S": "位移", "A": "音频", "C": "奥义点"]
         let n = names[body] ?? body
         return instant ? "\(n)（即时）" : n
     }
