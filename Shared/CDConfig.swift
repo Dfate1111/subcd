@@ -102,6 +102,10 @@ struct SubstituteCDState {
 
     private var lockLeft: Double = 0
     private var warmLeft: Double = 0
+    /// 去抖：同一读数连续出现几帧。单帧误读一个点就开表，是最常见的假触发来源，
+    /// 点那么大一块而判定只看中心 3×3，光标、特效、血条阴影扫过去都会闪一下。
+    private var candidateChakra: Int = -1
+    private var candidateHits: Int = 0
 
     init(config: CDConfig) {
         self.config = config
@@ -128,9 +132,22 @@ struct SubstituteCDState {
 
         guard config.useChakra, chakra >= 0, chakra <= config.chakraCount else {
             // 读不到就别留着旧基准，否则下次读到会拿一帧脏数据去比
-            if chakra < 0 { lastChakra = -1 }
+            if chakra < 0 {
+                lastChakra = -1
+                candidateChakra = -1
+                candidateHits = 0
+            }
             return remaining
         }
+
+        // 去抖：连续 2 帧读到同一个数才承认它变了
+        if chakra == candidateChakra {
+            candidateHits += 1
+        } else {
+            candidateChakra = chakra
+            candidateHits = 1
+        }
+        guard candidateHits >= 2 else { return remaining }
 
         let prev = lastChakra
         lastChakra = chakra
