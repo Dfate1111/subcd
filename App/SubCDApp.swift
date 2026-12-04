@@ -146,6 +146,7 @@ struct ContentView: View {
     @StateObject private var pip = PiPHost()
     @State private var config = SharedStore.loadConfig()
     @State private var showChakra = false
+    @State private var sideHintFromOCR = ""
 
     private let ticker = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
@@ -168,15 +169,18 @@ struct ContentView: View {
                 bus.tick()
                 pip.setRemaining(bus.remaining)
                 pip.setPoints(bus.metrics.chakra)
-                pip.setChakra(bus.metrics.chakra, max: config.chakraCount)
+                pip.setChakra(left: bus.metrics.leftChakra,
+                              right: bus.metrics.rightChakra,
+                              opponentSide: config.chakraSide)
                 pip.setConnected(bus.connected)
                 pip.setCD(config.cdSeconds)
             }
             .onChange(of: bus.detectedMineSide) { _, mine in
                 guard mine == 0 || mine == 1 else { return }
-                // 识别出我方在哪侧，监视的自然是另一侧
-                config.chakraSide = (mine == 0) ? 1 : 0
-                save()
+                // 以前这里直接改 config.chakraSide，等于让一个会认错的 OCR 决定读哪边。
+                // 认错一次整场读数就是反的，还不报错，比读不出来危险得多。
+                // 现在识别结果只做提示，实际监视侧永远以手动选择为准。
+                sideHintFromOCR = (mine == 0) ? "识别到我方在左，对手在右" : "识别到我方在右，对手在左"
             }
         }
         .navigationViewStyle(.stack)
@@ -351,13 +355,25 @@ struct ContentView: View {
                     .font(.caption)
                     .foregroundColor(bus.metrics.mySide >= 0 ? .green : .secondary)
 
-                Picker("手动指定（识别失败时兜底）", selection: Binding(
+                Picker("我在哪一侧（决定计时哪边）", selection: Binding(
                     get: { config.chakraSide },
                     set: { config.chakraSide = $0; save() })) {
                     Text("我在左").tag(1)
                     Text("我在右").tag(0)
                 }
                 .pickerStyle(.segmented)
+
+                Text(config.chakraSide == 0
+                     ? "当前计时：左侧那位的奥义点"
+                     : "当前计时：右侧那位的奥义点")
+                    .font(.caption)
+                    .foregroundColor(.orange)
+
+                if !sideHintFromOCR.isEmpty {
+                    Text(sideHintFromOCR)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
 
                 sliderRow("第一点 X",
                           value: Binding(get: { config.chakraX },
