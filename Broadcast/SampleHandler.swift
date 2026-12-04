@@ -80,7 +80,8 @@ final class FrameAnalyzer {
     func analyze(_ pixelBuffer: CVPixelBuffer, config: CDConfig) -> FrameMetrics {
         let fmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
 
-        if fmt == kCVPixelFormatType_32BGRA {
+        switch fmt {
+        case kCVPixelFormatType_32BGRA:
             CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
             defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
             guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else {
@@ -95,9 +96,161 @@ final class FrameAnalyzer {
                         bpr: CVPixelBufferGetBytesPerRow(pixelBuffer),
                         x0: roi.0, x1: roi.1, y0: roi.2, y1: roi.3,
                         step: directStep, config: config, fmt: fmt)
+
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+             kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+            // ReplayKit 在 iOS 26 上给的是 420f（双平面 YUV），不是 BGRA。
+            return scanYUV(pixelBuffer, config: config, fmt: fmt)
+
+        default:
+            return analyzeViaCI(pixelBuffer, config: config, fmt: fmt)
+        }
+    }
+
+    /// 把两条扫描路径共用的收尾（质心、帧差、返回）收在一处，
+    /// 免得 BGRA 与 YUV 两份循环各写一遍、改一份忘一份。
+    private func finalize(count: Int, roiW: Int, roiH: Int,
+                          white: Int, diffSum: Int,
+                          fgCount: Int, sumX: Int, sumY: Int, lumaSum: Int,
+                          fmt: UInt32) -> FrameMetrics {
+        var fgRatio = 0.0
+        var fgShift = 0.0
+        let minFg = max(4, count / 100)   // 少于 1% 采样点不算有前景，避免噪声抖动
+        if fgCount >= minFg {
+            fgRatio = Double(fgCount) / Double(max(count, 1))
+            let cx = Double(sumX) / Double(fgCount) / Double(max(roiW, 1))
+            let cy = Double(sumY) / Double(fgCount) / Double(max(roiH, 1))
+            if hasCentroid {
+                let dx = cx - prevCx
+                let dy = cy - prevCy
+                fgShift = (dx * dx + dy * dy).squareRoot()
+            }
+            prevCx = cx
+            prevCy = cy
+            hasCentroid = true
         }
 
-        return analyzeViaCI(pixelBuffer, config: config, fmt: fmt)
+        swap(&prevGray, &curGray)
+        let whiteRatio = Double(white) / Double(max(count, 1))
+        let meanDiff: Double
+        if hasPrev {
+            meanDiff = Double(diffSum) / Double(max(count, 1)) / 255.0
+        } else {
+            meanDiff = 0
+            hasPrev = true
+        }
+        let luma = Double(lumaSum) / Double(max(count, 1))
+
+        return FrameMetrics(whiteRatio: whiteRatio,
+                            meanDiff: meanDiff,
+                            fgRatio: fgRatio,
+                            fgShift: fgShift,
+                            luma: luma,
+                            fmt: fmt)
+    }
+
+    /// 420f / 420v 双平面 YUV：Y 平面本身就是亮度，直接取，不做任何色彩空间转换。
+    /// 白亮检测看「Y 够高 + Cb/Cr 贴近中性 128」——纯白在 YUV 里就是高亮度加零彩度，
+    /// 这比先转成 RGB 再比三个通道更准，也不受 YUV→RGB 的矩阵误差影响。
+    private func scanYUV(_ pb: CVPixelBuffer, config: CDConfig, fmt: UInt32) -> FrameMetrics {
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+
+        guard let yRaw = CVPixelBufferGetBaseAddressOfPlane(pb, 0) else {
+            return FrameMetrics(fmt: fmt)
+        }
+        let yBpr = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+        let w = CVPixelBufferGetWidth(pb)
+        let h = CVPixelBufferGetHeight(pb)
+        guard w > 0, h > 0 else { return FrameMetrics(fmt: fmt) }
+
+        let cRaw = CVPixelBufferGetBaseAddressOfPlane(pb, 1)
+        let cBpr = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
+
+        let roi = clampedROI(config.roi, w: w, h: h)
+        let (x0, x1, y0, y1) = roi
+        let step = directStep
+        let cols = (x1 - x0) / step
+        let rows = (y1 - y0) / step
+        guard cols > 0, rows > 0 else { return FrameMetrics(fmt: fmt) }
+
+        let count = cols * rows
+        let roiW = cols * step
+        let roiH = rows * step
+
+        if curGray.count != count { curGray = [UInt8](repeating: 0, count: count) }
+        if prevGray.count != count { prevGray = [UInt8](repeating: 0, count: count) }
+        if bgGray.count != count { bgGray = [UInt8](repeating: 0, count: count) }
+        if bgRem.count != count { bgRem = [Int16](repeating: 0, count: count) }
+
+        let level = config.whiteLevel
+        let fgTh = config.fgPixelThreshold
+        let chromaTol = 30
+
+        let py = yRaw.assumingMemoryBound(to: UInt8.self)
+        let pc = cRaw?.assumingMemoryBound(to: UInt8.self)
+
+        var white = 0
+        var diffSum = 0
+        var fgCount = 0
+        var sumX = 0
+        var sumY = 0
+        var lumaSum = 0
+        var idx = 0
+
+        for ry in 0..<rows {
+            let y = y0 + ry * step
+            let yRow = py + y * yBpr
+            let cRow = pc.map { $0 + (y / 2) * cBpr }
+            for cx in 0..<cols {
+                let x = x0 + cx * step
+                let gray = yRow[x]
+                curGray[idx] = gray
+                lumaSum += Int(gray)
+
+                if Int(gray) >= level {
+                    if let cRow {
+                        let ci = (x / 2) * 2
+                        let cb = Int(cRow[ci])
+                        let cr = Int(cRow[ci + 1])
+                        if abs(cb - 128) <= chromaTol && abs(cr - 128) <= chromaTol { white += 1 }
+                    } else {
+                        white += 1
+                    }
+                }
+
+                diffSum += abs(Int(gray) - Int(prevGray[idx]))
+
+                if hasBg {
+                    let bgv = Int(bgGray[idx])
+                    let d = abs(Int(gray) - bgv)
+                    if d > fgTh {
+                        fgCount += 1
+                        sumX += cx * step
+                        sumY += ry * step
+                    }
+                    let acc = Int(bgRem[idx]) + (Int(gray) - bgv)
+                    let s = acc / 48
+                    if s != 0 {
+                        bgGray[idx] = UInt8(clamping: bgv + s)
+                        bgRem[idx] = Int16(acc - s * 48)
+                    } else {
+                        bgRem[idx] = Int16(acc)
+                    }
+                } else {
+                    bgGray[idx] = gray
+                    bgRem[idx] = 0
+                }
+
+                idx += 1
+            }
+        }
+        if !hasBg { hasBg = true }
+
+        return finalize(count: count, roiW: roiW, roiH: roiH,
+                        white: white, diffSum: diffSum,
+                        fgCount: fgCount, sumX: sumX, sumY: sumY, lumaSum: lumaSum,
+                        fmt: fmt)
     }
 
     private func clampedROI(_ roi: CGRect, w: Int, h: Int) -> (Int, Int, Int, Int) {
@@ -231,41 +384,10 @@ final class FrameAnalyzer {
         }
         if !hasBg { hasBg = true }
 
-        // 质心与位移
-        var fgRatio = 0.0
-        var fgShift = 0.0
-        let minFg = max(4, count / 100)   // 少于 1% 采样点不算有前景，避免噪声抖动
-        if fgCount >= minFg {
-            fgRatio = Double(fgCount) / Double(max(count, 1))
-            let cx = Double(sumX) / Double(fgCount) / Double(max(roiW, 1))
-            let cy = Double(sumY) / Double(fgCount) / Double(max(roiH, 1))
-            if hasCentroid {
-                let dx = cx - prevCx
-                let dy = cy - prevCy
-                fgShift = (dx * dx + dy * dy).squareRoot()
-            }
-            prevCx = cx
-            prevCy = cy
-            hasCentroid = true
-        }
-
-        swap(&prevGray, &curGray)
-        let whiteRatio = Double(white) / Double(max(count, 1))
-        let meanDiff: Double
-        if hasPrev {
-            meanDiff = Double(diffSum) / Double(max(count, 1)) / 255.0
-        } else {
-            meanDiff = 0
-            hasPrev = true
-        }
-        let luma = Double(lumaSum) / Double(max(count, 1))
-
-        return FrameMetrics(whiteRatio: whiteRatio,
-                            meanDiff: meanDiff,
-                            fgRatio: fgRatio,
-                            fgShift: fgShift,
-                            luma: luma,
-                            fmt: fmt)
+        return finalize(count: count, roiW: roiW, roiH: roiH,
+                        white: white, diffSum: diffSum,
+                        fgCount: fgCount, sumX: sumX, sumY: sumY, lumaSum: lumaSum,
+                        fmt: fmt)
     }
 
     func resetHistory() {
