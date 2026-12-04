@@ -56,7 +56,8 @@ enum SharedBus {
             m.audioAlive ? "1" : "0",
             m.reason.isEmpty ? "-" : m.reason,
             String(m.fmt),
-            f(m.luma)
+            f(m.luma),
+            String(m.chakra)
         ]
         post("metrics", parts.joined(separator: "|"))
     }
@@ -147,6 +148,7 @@ enum SharedBus {
             reason: p[9] == "-" ? "" : p[9],
             audioAlive: p[8] == "1",
             luma: p.count >= 12 ? (Double(p[11]) ?? 0) : 0,
-            fmt: p.count >= 12 ? (Int(p[10]) ?? 0) : 0)
+            fmt: p.count >= 12 ? (Int(p[10]) ?? 0) : 0,
+            chakra: p.count >= 13 ? (Int(p[12]) ?? -1) : -1)
     }
 }
