@@ -310,12 +310,14 @@ final class PiPHost: NSObject, ObservableObject {
     /// 否则每 0.2 秒一次的推送会把倒计时钉死在起点。
     func setRemaining(_ v: Double) {
         pushCount += 1
-        // 扩展以 5Hz 推来真实剩余秒数，直接认它为准。
-        // 原来那套「本地递减跑偏超过 0.6 秒才重置锚点」的判据，在推送值稳定、
-        // 本地锚点又没被记住时会一直不重置，倒计时就永远停在 0。
-        // 10fps 的 ticker 在这个锚点之间做线性递减，视觉上足够平滑。
-        anchorValue = max(0, v)
-        anchorTime = Date()
+        // 扩展以 5Hz 推来真实剩余秒数。这里只在「确实出现新一次触发」时才
+        // 挪锚点：推送值明显大于本地投影（新开表），或者已经归零。
+        // 否则每 0.5 秒无条件重锚，倒计时就会被钉在推送值上来回跳。
+        let projected = max(0, anchorValue - Date().timeIntervalSince(anchorTime))
+        if v > projected + 0.4 || (v <= 0.001 && projected > 0.05) {
+            anchorValue = max(0, v)
+            anchorTime = Date()
+        }
     }
 
     func setConnected(_ on: Bool) {
