@@ -25,12 +25,15 @@ enum ChakraScanner {
     private static let goldMin: (Int, Int, Int) = (179, 19, 1)
     private static let goldMax: (Int, Int, Int) = (255, 255, 206)
 
-    /// YUV 路径的亮度门槛。暗青 Y 上界约 60，亮蓝下界约 89，取中间 70 最稳。
-    private static let yuvLevel = 70
+    /// YUV 路径的亮度门槛（保留常量，实际判据统一走 config.chakraLevel）
+    private static let yuvLevel = 100
 
-    /// 单点采样半径（像素）。点本身宽约 22–24 像素，取 7×7 平均：
-    /// 既吃掉缩放与压缩噪点，又不会碰到底色或相邻那颗点。
-    private static let sampleRadius = 3
+    /// 单点采样半径（像素）。
+    /// 注意 ReplayKit 的缓冲只有 884 宽，一颗点在里面只剩 7 个像素左右，
+    /// 半径取 3（7×7）会把整个点连同周边暗边一起平均进去，平均亮度被拉到
+    /// 门槛以下就漏检——实测表现为「4 颗只报 3 颗」。取 1（3×3）刚好落在
+    /// 点芯上，既压噪点又不吃进边缘。
+    private static let sampleRadius = 1
 
     /// 返回非暗青的点数；-1 表示这一帧没读出可信值。
     /// - Parameter side: 0 = 左侧（我方），1 = 右侧（对方）。
@@ -94,15 +97,15 @@ enum ChakraScanner {
             let r = rSum / n, g = gSum / n, b = bSum / n
 
             if isBGRA {
-                if inRange(r, g, b, goldMin, goldMax)
-                    || inRange(r, g, b, blueMin, blueMax) {
-                    lit += 1
-                }
-                // 落在暗青区间 → 空槽，不计数。
-                // 三条都不匹配的（比如血条红底、背景花纹）也不算点亮，
-                // 这比「Y >= 某个门槛」更保守，宁可少数也不要误报。
+                // 亮度判据就够了：实测空槽 Y≈45（暗紫），实点 Y≈180~240，
+                // 中间隔着一百多，阈值放 100 稳得很。
+                // 之前那套「逐通道落在亮蓝/赤金区间」在缩放后的缓冲里反而更脆：
+                // 884 宽的缓冲里一颗点只有 7 个像素，3×3 平均下来边缘一混色，
+                // R 就飘出区间，报 0。整数亮度不受单一通道漂移影响。
+                let yy = (r * 299 + g * 587 + b * 114) / 1000
+                if Double(yy) >= config.chakraLevel { lit += 1 }
             } else {
-                if r >= yuvLevel { lit += 1 }
+                if Double(r) >= config.chakraLevel { lit += 1 }
             }
         }
         return lit
