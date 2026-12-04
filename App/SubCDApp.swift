@@ -424,6 +424,8 @@ struct ContentView: View {
                 hot: bus.metrics.mySide >= 0)
             row("剩余", String(format: "%.2f s", bus.remaining), hot: bus.remaining > 0)
             row("上次触发", bus.metrics.reason.isEmpty ? "—" : "对手点数 -1", hot: true)
+            row("采集画面", bus.metrics.bufW > 0
+                ? "\(bus.metrics.bufW) × \(bus.metrics.bufH)" : "—", hot: false)
         } header: {
             Text("5 · 实时")
         }
