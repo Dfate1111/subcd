@@ -55,10 +55,16 @@ final class BusBridge: ObservableObject {
     /// 包里有没有 ReplayKit 扩展。没有就说明签名时扩展没打进去，
     /// 这时候无论怎么点「启动采集」都不会有数据。
     @Published var extensionPresent = false
+    /// 有没有录好的替身音效模板
+    @Published var hasTemplate: Bool = false
+    /// 正在录模板
+    @Published var capturing: Bool = false
 
     private var lastAlive: Date?
+    private var captureDeadline: Date?
 
     init() {
+        hasTemplate = SharedStore.hasTemplate()
         if let dir = Bundle.main.builtInPlugInsURL,
            let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
             extensionPresent = items.contains { $0.pathExtension == "appex" }
@@ -103,9 +109,25 @@ final class BusBridge: ObservableObject {
             }
         case "cfg":
             break
+        case "captured":
+            capturing = false
+            hasTemplate = true
+        case "capturefail":
+            capturing = false
         default:
             break
         }
+    }
+
+    /// 让扩展开录。4 秒后扩展自己收尾并存模板，然后推 "captured" 回来。
+    func startCapture() {
+        capturing = true
+        captureDeadline = Date().addingTimeInterval(6.0)
+        SharedBus.post("recstart")
+    }
+
+    func refreshTemplateFlag() {
+        hasTemplate = SharedStore.hasTemplate()
     }
 
     private func markAlive() {
@@ -115,6 +137,9 @@ final class BusBridge: ObservableObject {
 
     /// 心跳超时判定（由界面定时器驱动）
     func tick() {
+        if capturing, let d = captureDeadline, Date() > d {
+            capturing = false
+        }
         guard let lastAlive else {
             connected = false
             return
@@ -162,6 +187,7 @@ struct ContentView: View {
     @State private var showFusion = false
     @State private var showAudio = false
     @State private var showChakra = false
+    @State private var showTemplate = false
 
     private var extensionID: String {
         (Bundle.main.bundleIdentifier ?? "com.example.SubCD") + ".Broadcast"
@@ -457,6 +483,51 @@ struct ContentView: View {
                         .font(.caption2)
                 }
 
+                // ── 音效模板（最像「替身」的一路） ──
+                Section {
+                    DisclosureGroup("替身音效识别", isExpanded: $showTemplate) {
+                        Toggle("启用音效模板", isOn: Binding(
+                            get: { config.useTemplate },
+                            set: { config.useTemplate = $0; save() }))
+
+                        HStack {
+                            Text("模板：\(bus.hasTemplate ? "已录制" : "未录制")")
+                                .font(.subheadline)
+                                .foregroundColor(bus.hasTemplate ? .green : .orange)
+                            Spacer()
+                        }
+
+                        HStack {
+                            Text("当前相似度")
+                            Spacer()
+                            Text(String(format: "%.3f", metrics.templateScore))
+                                .monospacedDigit()
+                                .foregroundColor(metrics.templateScore >= config.templateMinScore
+                                                 ? .red : .secondary)
+                        }
+
+                        sliderRow("相似度门槛", value: Binding(
+                            get: { config.templateMinScore },
+                            set: { config.templateMinScore = $0; save() }),
+                            range: 0.60...0.98, step: 0.01, fmt: "%.2f")
+
+                        Button(bus.capturing ? "正在录音…（对着麦克风无用，直接放替身）" : "录制替身音效") {
+                            bus.startCapture()
+                        }
+                        .disabled(bus.capturing)
+
+                        Button("清除模板", role: .destructive) {
+                            SharedStore.clearTemplate()
+                            bus.refreshTemplateFlag()
+                        }
+                    }
+                } header: {
+                    Text("8 · 音效模板")
+                } footer: {
+                    Text("先在训练场放一次替身，同时点「录制」。录满 4 秒后自动挑最响的一段做模板，之后每次听到这个声音就开表。命中时若已经在计时则忽略——那多半是自己放的或上一声的尾音。相似度平时应在 0.4 以下，替身那一下会冲到 0.9 左右。")
+                        .font(.caption2)
+                }
+
                 // ── 实时指标（调参时看这里） ──
                 Section {
                     metricRow("白亮占比", value: String(format: "%.4f", metrics.white),
@@ -539,7 +610,7 @@ struct ContentView: View {
     private func channelName(_ code: String) -> String {
         let instant = code.hasPrefix("!")
         let body = instant ? String(code.dropFirst()) : code
-        let names = ["W": "白亮", "D": "帧差", "F": "前景", "S": "位移", "A": "音频", "C": "奥义点"]
+        let names = ["W": "白亮", "D": "帧差", "F": "前景", "S": "位移", "A": "音频", "C": "奥义点", "T": "音效"]
         let n = names[body] ?? body
         return instant ? "\(n)（即时）" : n
     }
