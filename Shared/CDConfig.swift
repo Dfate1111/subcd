@@ -33,15 +33,17 @@ struct CDConfig: Codable, Equatable {
     // MARK: 奥义点
 
     var useChakra: Bool = true
-    /// 左方第一颗点的归一化 X
-    var chakraX: Double = 0.1073
+    /// 左方第一颗点的归一化 X。
+    /// 实测自 2622×1206 对局截图：四颗点中心 x = 421 / 455 / 489 / 523，y = 139。
+    var chakraX: Double = 0.1605
     /// 点的归一化 Y
-    var chakraY: Double = 0.1019
+    var chakraY: Double = 0.1153
     /// 相邻两颗点的水平间距
-    var chakraStepX: Double = 0.0159
-    /// 右方第一颗点的归一化 X（右侧从右往左排）
-    var chakraRightX: Double = 0.8896
-    /// 亮度门槛：暗青空槽在 Y≈60 以下，亮蓝实点在 Y≈89 以上，取中间
+    var chakraStepX: Double = 0.0130
+    /// 右方第一颗点的归一化 X（右侧从右往左排，第一颗最靠右）。
+    /// 同一张截图右侧四颗 x = 2196 / 2160 / 2128 / 2094。
+    var chakraRightX: Double = 0.8375
+    /// 亮度门槛：暗紫空槽的 Y 约 53，亮蓝实点在 Y≈200 以上，70 落得很安全
     var chakraLevel: Double = 70
     /// 一局最多几颗点（普通忍者 4，个别 6）
     var chakraCount: Int = 4
@@ -60,8 +62,12 @@ struct CDConfig: Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case cdSeconds, lockSeconds, warmupSeconds
-        case useChakra, chakraX, chakraY, chakraStepX, chakraRightX
-        case chakraLevel, chakraCount, chakraSide, myNickname
+        case useChakra, chakraLevel, chakraCount, chakraSide, myNickname
+        // 点位换过三代默认值，一律换成新 key，否则手机上存着的旧坐标会盖掉新的。
+        case chakraX = "chakraX3"
+        case chakraY = "chakraY3"
+        case chakraStepX = "chakraStepX3"
+        case chakraRightX = "chakraRightX3"
     }
 
     init() {}
@@ -228,6 +234,9 @@ enum SharedStore {
         var mySide: Int = -1
         /// 上次触发原因代号，空表示还没触发过
         var reason: String = ""
+        /// 采集画面尺寸，用来核对点位是按哪个方向算的
+        var bufW: Int = 0
+        var bufH: Int = 0
     }
 
     static func writeMetrics(_ m: Metrics) {
