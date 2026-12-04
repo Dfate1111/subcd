@@ -48,6 +48,10 @@ struct CDConfig: Codable, Equatable {
     /// 一局最多几颗点（普通忍者 4，个别 6）
     var chakraCount: Int = 4
 
+    /// 采集缓冲里画面的旋转：把缓冲转多少度才正过来。
+    /// 横屏游戏在 ReplayKit 里给的是竖屏缓冲（实测 884×1920），必须转 90 或 270。
+    var screenRotation: Int = 90
+
     /// 读哪一侧：0 = 左，1 = 右。昵称识别成功后会被自动改写。
     var chakraSide: Int = 0
 
@@ -64,6 +68,7 @@ struct CDConfig: Codable, Equatable {
         case cdSeconds, lockSeconds, warmupSeconds
         case useChakra, chakraLevel, chakraSide, myNickname
         case chakraCount = "chakraCount3"
+        case screenRotation = "screenRotationV1"
         // 点位换过三代默认值，一律换成新 key，否则手机上存着的旧坐标会盖掉新的。
         case chakraX = "chakraX3"
         case chakraY = "chakraY3"
@@ -87,6 +92,7 @@ struct CDConfig: Codable, Equatable {
         chakraRightX = try c.decodeIfPresent(Double.self, forKey: .chakraRightX) ?? d.chakraRightX
         chakraLevel = try c.decodeIfPresent(Double.self, forKey: .chakraLevel) ?? d.chakraLevel
         chakraCount = try c.decodeIfPresent(Int.self, forKey: .chakraCount) ?? d.chakraCount
+        screenRotation = try c.decodeIfPresent(Int.self, forKey: .screenRotation) ?? d.screenRotation
         chakraSide = try c.decodeIfPresent(Int.self, forKey: .chakraSide) ?? d.chakraSide
         myNickname = try c.decodeIfPresent(String.self, forKey: .myNickname) ?? d.myNickname
     }
