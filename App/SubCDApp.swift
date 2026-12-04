@@ -485,29 +485,13 @@ struct ContentView: View {
                             .font(.subheadline)
                             .foregroundColor(metrics.chakra >= 0 ? .green : .orange)
 
-                        Picker("监视哪一侧（对方在哪）", selection: Binding(
+                        Picker("我方血条在哪侧", selection: Binding(
                             get: { config.chakraSide },
                             set: { config.chakraSide = $0; save() })) {
-                            Text("对方在左").tag(0)
-                            Text("对方在右").tag(1)
+                            Text("我在左（默认）").tag(1)
+                            Text("我在右").tag(0)
                         }
                         .pickerStyle(.segmented)
-
-                        Button {
-                            bus.startSideCalib()
-                        } label: {
-                            HStack {
-                                Image(systemName: "arrow.left.arrow.right.circle")
-                                Text(bus.sideCalibrating ? "观察中…放一次替身" : "自动识别我方在哪侧")
-                            }
-                        }
-                        .disabled(!bus.connected)
-
-                        if !bus.sideCalibResult.isEmpty {
-                            Text(bus.sideCalibResult)
-                                .font(.caption)
-                                .foregroundColor(bus.detectedMineSide >= 0 ? .green : .secondary)
-                        }
 
                         sliderRow("第一点 X", value: Binding(
                             get: { config.chakraX },
