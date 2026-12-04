@@ -240,6 +240,18 @@ final class PiPHost: NSObject, ObservableObject {
         }
 
         if pipController == nil {
+            // PiP 靠 controlTimebase 判断「这一层确实在播」。不给它 timebase，
+            // 即使帧一直在推，isPictureInPicturePossible 也会一直返回 false，
+            // 点启动就弹「当前不可启动画中画」。
+            var tb: CMTimebase?
+            if CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault,
+                                               sourceClock: CMClockGetHostTimeClock(),
+                                               timebaseOut: &tb) == noErr, let tb {
+                CMTimebaseSetTime(tb, time: CMTime(value: 0, timescale: 600))
+                CMTimebaseSetRate(tb, rate: 1.0)
+                displayLayer.controlTimebase = tb
+            }
+
             let source = AVPictureInPictureController.ContentSource(
                 sampleBufferDisplayLayer: displayLayer,
                 playbackDelegate: self)
@@ -324,21 +336,41 @@ final class PiPHost: NSObject, ObservableObject {
         // 有后台执行权，画中画才能真正跟着倒计时走。
         SilentKeeper.shared.start()
 
-        guard let pipController else {
+        guard pipController != nil else {
             lastError = "PiP 控制器未初始化，先 attach 到视图"
             return
         }
-        // 内联画面必须先真的出过一帧，isPictureInPicturePossible 才会是 true。
+        lastError = nil
+
+        // 内联画面必须先真的出过一帧，isPictureInPicturePossible 才会转 true。
+        // 这一帧刚入队、layer 还没消费完，立刻判断必然是 false，所以下面带重试。
+        sentFrames += 1
         renderer.enqueue(into: displayLayer,
                          remaining: currentRemaining,
                          cdSeconds: cdSeconds,
                          connected: connected,
-                         score: score)
+                         score: score,
+                         tick: sentFrames)
 
+        attemptStart(retries: 8)
+    }
+
+    /// 拉起画中画。isPictureInPicturePossible 是异步就绪的（layer 要真正
+    /// 渲染过内容、timebase 要跑起来），点一次就判死会误报，这里每 0.4 秒
+    /// 重试一次，最多 8 次（约 3.2 秒）。
+    private func attemptStart(retries: Int) {
+        guard let pipController else { return }
         if pipController.isPictureInPicturePossible {
             pipController.startPictureInPicture()
-        } else {
-            lastError = "当前不可启动画中画，先让内联画面出现一帧再试"
+            return
+        }
+        guard retries > 0 else {
+            lastError = "画中画仍不可用：确认已点「开始直播」，并在系统设置里允许本 App 使用画中画"
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self, !self.active else { return }
+            self.attemptStart(retries: retries - 1)
         }
     }
 
