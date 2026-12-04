@@ -210,7 +210,8 @@ struct CDConfig: Codable, Equatable {
         fireLevel = try c.decodeIfPresent(Double.self, forKey: .fireLevel) ?? d.fireLevel
         instantLevel = try c.decodeIfPresent(Double.self, forKey: .instantLevel) ?? d.instantLevel
         audioSoloLevel = try c.decodeIfPresent(Double.self, forKey: .audioSoloLevel) ?? d.audioSoloLevel
-        useChakra = try c.decodeIfPresent(Bool.self, forKey: .useChakra) ?? d.useChakra        chakraX = try c.decodeIfPresent(Double.self, forKey: .chakraX) ?? d.chakraX
+        useChakra = try c.decodeIfPresent(Bool.self, forKey: .useChakra) ?? d.useChakra
+        chakraX = try c.decodeIfPresent(Double.self, forKey: .chakraX) ?? d.chakraX
         chakraY = try c.decodeIfPresent(Double.self, forKey: .chakraY) ?? d.chakraY
         chakraStepX = try c.decodeIfPresent(Double.self, forKey: .chakraStepX) ?? d.chakraStepX
         chakraRightX = try c.decodeIfPresent(Double.self, forKey: .chakraRightX) ?? d.chakraRightX
