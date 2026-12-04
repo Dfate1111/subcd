@@ -69,6 +69,14 @@ final class BusBridge: ObservableObject {
             extensionPresent = items.contains { $0.pathExtension == "appex" }
         }
 
+        // 没有 App Group 时 Darwin 通知从扩展发出会被静默丢弃，
+        // 本地回环 TCP 是唯一可靠的那条线，必须由两端各自开自己那口。
+        BusRoute.peerPort = BusRoute.extListen
+        BusTCP.startServer(port: BusRoute.appListen) { [weak self] line in
+            guard let self, let parts = SharedBus.split(line: line) else { return }
+            DispatchQueue.main.async { self.handle(parts.0, parts.1) }
+        }
+
         SharedBus.listen { [weak self] kind, payload in
             guard let self else { return }
             DispatchQueue.main.async { self.handle(kind, payload) }
@@ -122,6 +130,10 @@ final class BusBridge: ObservableObject {
         if let t = lastAlive, Date().timeIntervalSince(t) > 2.0 {
             connected = false
             active = false
+        }
+        // 没连上就主动敲一下扩展的门。扩展收到会回 hello，链路自然接起来。
+        if !connected {
+            SharedBus.post("wantcfg")
         }
     }
 }
