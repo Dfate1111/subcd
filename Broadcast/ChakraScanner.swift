@@ -21,7 +21,9 @@ enum ChakraScanner {
     private static let maxRadius = 24
 
     /// 返回读到的点数；-1 表示这一帧没读出可信值（锁内存失败、尺寸异常、功能没开）。
-    static func points(_ pb: CVPixelBuffer, config: CDConfig) -> Int {
+    /// - Parameter side: 0 = 左侧（我方），1 = 右侧（对方）。显式传入是为了让校准
+    ///   流程能同时读两侧做对比，不依赖 config 里的当前选择。
+    static func points(_ pb: CVPixelBuffer, side: Int, config: CDConfig) -> Int {
         guard config.useChakra else { return -1 }
         let count = max(1, min(config.chakraCount, 8))
 
@@ -51,7 +53,7 @@ enum ChakraScanner {
         let px = raw.assumingMemoryBound(to: UInt8.self)
 
         let fw = Double(width), fh = Double(height)
-        let firstX = (config.chakraSide == 1) ? config.chakraRightX : config.chakraX
+        let firstX = (side == 1) ? config.chakraRightX : config.chakraX
         let cy = Int(config.chakraY * fh)
         let stepPx = config.chakraStepX * fw
         let radius = Int((config.chakraRadius * fw).rounded())
@@ -98,7 +100,7 @@ enum ChakraScanner {
     }
 
     /// 调试用：把每颗点读到的平均亮度吐出来，方便对着实际画面定点位和门槛。
-    static func probe(_ pb: CVPixelBuffer, config: CDConfig) -> [Int] {
+    static func probe(_ pb: CVPixelBuffer, side: Int, config: CDConfig) -> [Int] {
         guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return [] }
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
 
@@ -125,7 +127,7 @@ enum ChakraScanner {
         let px = raw.assumingMemoryBound(to: UInt8.self)
 
         let fw = Double(width), fh = Double(height)
-        let firstX = (config.chakraSide == 1) ? config.chakraRightX : config.chakraX
+        let firstX = (side == 1) ? config.chakraRightX : config.chakraX
         let cy = Int(config.chakraY * fh)
         let stepPx = config.chakraStepX * fw
         let r = max(minRadius, min(maxRadius, Int((config.chakraRadius * fw).rounded())))
