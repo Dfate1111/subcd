@@ -168,6 +168,7 @@ struct ContentView: View {
                 bus.tick()
                 pip.setRemaining(bus.remaining)
                 pip.setPoints(bus.metrics.chakra)
+                pip.setChakra(bus.metrics.chakra, max: config.chakraCount)
                 pip.setConnected(bus.connected)
                 pip.setCD(config.cdSeconds)
             }
