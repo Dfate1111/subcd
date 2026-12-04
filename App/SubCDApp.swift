@@ -39,33 +39,78 @@ struct BroadcastPicker: UIViewRepresentable {
 
 // MARK: - 主界面
 
+/// 主 App 侧的最新配置，给 BusBridge 回推扩展用
+enum ConfigRelay {
+    static var current: CDConfig?
+}
+
 /// Darwin 通知 → SwiftUI 可观察状态。
 /// 扩展每次推倒计时/指标，这里就 objectWillChange，body 自动重算。
 final class BusBridge: ObservableObject {
     @Published var remaining: Double = 0
     @Published var metrics = SharedStore.Metrics()
     @Published var active = false
+    /// 扩展是否在推数据（靠固定名字的心跳判断）
+    @Published var connected = false
+    /// 包里有没有 ReplayKit 扩展。没有就说明签名时扩展没打进去，
+    /// 这时候无论怎么点「启动采集」都不会有数据。
+    @Published var extensionPresent = false
+
+    private var lastAlive: Date?
 
     init() {
+        if let dir = Bundle.main.builtInPlugInsURL,
+           let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            extensionPresent = items.contains { $0.pathExtension == "appex" }
+        }
+
         SharedBus.listen { [weak self] kind, payload in
             DispatchQueue.main.async {
                 guard let self else { return }
                 switch kind {
                 case "remain":
                     self.remaining = Double(payload) ?? 0
+                    self.markAlive()
                 case "metrics":
                     if let m = SharedBus.metrics(fromPayload: payload) {
                         self.metrics = m
                     }
+                    self.markAlive()
                 case "active":
                     self.active = payload == "1"
+                    if payload == "1" { self.markAlive() }
+                case "alive":
+                    self.active = true
+                    self.markAlive()
+                case "hello", "wantcfg":
+                    // 扩展起来了 / 在要配置：立刻把当前配置推过去。
+                    // 扩展往往比主 App 晚启动，不主动回推它就一直用默认参数。
+                    if let cfg = ConfigRelay.current {
+                        SharedBus.postConfig(cfg)
+                    }
                 case "cfg":
-                    // 扩展不会下发配置，忽略
                     break
                 default:
                     break
                 }
             }
+        }
+    }
+
+    private func markAlive() {
+        connected = true
+        lastAlive = Date()
+    }
+
+    /// 心跳超时判定（由界面定时器驱动）
+    func tick() {
+        guard let lastAlive else {
+            connected = false
+            return
+        }
+        if Date().timeIntervalSince(lastAlive) > 2.0 {
+            connected = false
+            active = false
         }
     }
 
@@ -95,6 +140,13 @@ struct ContentView: View {
     private var metrics: SharedStore.Metrics { bus.metrics }
     private var broadcastOn: Bool { bus.active }
 
+    /// 采集状态的三态：扩展不在包里 / 扩展在但没启动 / 已连通
+    private var statusText: String {
+        if !bus.extensionPresent { return "扩展未安装" }
+        if bus.connected { return "采集已连接" }
+        return "未开始采集"
+    }
+
     @State private var showVisual = false
     @State private var showFusion = false
     @State private var showAudio = false
@@ -119,12 +171,12 @@ struct ContentView: View {
                         VStack(spacing: 2) {
                             Text(remaining > 0.001
                                  ? String(format: "%.1fs", remaining)
-                                 : "READY")
+                                 : (bus.connected ? "READY" : "NO SIG"))
                                 .font(.system(size: 40, weight: .heavy, design: .monospaced))
-                                .foregroundStyle(remaining > 0.001 ? .red : .green)
-                            Text(broadcastOn ? "采集运行中" : "未开始采集")
+                                .foregroundStyle(remaining > 0.001 ? .red : (bus.connected ? .green : .gray))
+                            Text(statusText)
                                 .font(.caption2)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(bus.connected ? .green : .secondary)
                         }
                     }
                 } header: {
@@ -143,6 +195,17 @@ struct ContentView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+
+                    // 诊断：把「扩展在不在」「连没连上」摊开说，不让人靠猜
+                    Label {
+                        Text(bus.connected ? "已连上采集扩展，开始检测" :
+                             (bus.extensionPresent ? "点了上面的按钮，选 SubCD Broadcast 后要按「开始直播」"
+                                                   : "扩展没进包：重签名时没勾选 PlugIns，或改了主 App 的 Bundle ID"))
+                            .font(.caption)
+                    } icon: {
+                        Image(systemName: bus.connected ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    }
+                    .foregroundStyle(bus.connected ? .green : .orange)
                 } header: {
                     Text("1 · 启动屏幕采集")
                 }
@@ -360,6 +423,7 @@ struct ContentView: View {
             .navigationTitle("替身 CD")
             .onAppear {
                 pip.setCD(config.cdSeconds)
+                ConfigRelay.current = config
                 // App 启动/回到前台时主动推一次配置：扩展可能已经跑起来了，
                 // 不推的话它手里还是上一次（甚至默认）的参数。
                 SharedBus.postConfig(config)
@@ -367,6 +431,8 @@ struct ContentView: View {
             }
             .onReceive(ticker) { _ in
                 bus.pull()
+                bus.tick()
+                pip.setConnected(bus.connected)
             }
         }
     }
@@ -384,6 +450,7 @@ struct ContentView: View {
     }
 
     private func save() {
+        ConfigRelay.current = config
         SharedStore.saveConfig(config)
     }
 
