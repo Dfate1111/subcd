@@ -59,6 +59,10 @@ final class BusBridge: ObservableObject {
     @Published var hasTemplate: Bool = false
     /// 正在录模板
     @Published var capturing: Bool = false
+    /// 自动学习攒了几个候选
+    @Published var learnedSamples: Int = 0
+    /// 自动学习成功次数（界面拿它来顺手打开模板开关）
+    @Published var autoLearnedCount: Int = 0
 
     private var lastAlive: Date?
     private var captureDeadline: Date?
@@ -112,6 +116,11 @@ final class BusBridge: ObservableObject {
         case "captured":
             capturing = false
             hasTemplate = true
+        case "autolearn":
+            hasTemplate = true
+            autoLearnedCount += 1
+        case "learn":
+            learnedSamples = Int(payload) ?? 0
         case "capturefail":
             capturing = false
         default:
@@ -498,6 +507,16 @@ struct ContentView: View {
                         }
 
                         HStack {
+                            Text("自动学习")
+                            Spacer()
+                            Text(bus.learnedSamples > 0
+                                 ? "攒了 \(bus.learnedSamples) / 3 段"
+                                 : "等对局里的替身")
+                                .font(.subheadline)
+                                .foregroundColor(bus.learnedSamples > 0 ? .blue : .secondary)
+                        }
+
+                        HStack {
                             Text("当前相似度")
                             Spacer()
                             Text(String(format: "%.3f", metrics.templateScore))
@@ -524,7 +543,7 @@ struct ContentView: View {
                 } header: {
                     Text("8 · 音效模板")
                 } footer: {
-                    Text("先在训练场放一次替身，同时点「录制」。录满 4 秒后自动挑最响的一段做模板，之后每次听到这个声音就开表。命中时若已经在计时则忽略——那多半是自己放的或上一声的尾音。相似度平时应在 0.4 以下，替身那一下会冲到 0.9 左右。")
+                    Text("不用录。开着采集打两三局，视觉那几路判定出替身时，程序会自动回看那 0.3 秒的音频，攒够 3 段相似的就把它们定成模板，然后自己把开关打开。相似度平时应在 0.4 以下，替身那一下会冲到 0.9 左右。手动录制那份留作兜底。")
                         .font(.caption2)
                 }
 
@@ -599,6 +618,13 @@ struct ContentView: View {
                 pip.setRemaining(bus.remaining)
                 pip.setScore(bus.metrics.score)
                 pip.setCD(config.cdSeconds)
+            }
+            .onChange(of: bus.autoLearnedCount) { _, _ in
+                // 自动学会了就顺手把开关打开，省得用户再来点一次
+                if !config.useTemplate {
+                    config.useTemplate = true
+                    save()
+                }
             }
         }
     }
