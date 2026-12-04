@@ -444,6 +444,11 @@ struct ContentView: View {
                 bus.pull()
                 bus.tick()
                 pip.setConnected(bus.connected)
+                // 画中画不读任何共享缓存（没有 App Group 时那是空文件），
+                // 只吃这里推过来的值，再由 PiPHost 用锚点法自己走秒。
+                pip.setRemaining(bus.remaining)
+                pip.setScore(bus.metrics.score)
+                pip.setCD(config.cdSeconds)
             }
         }
     }
