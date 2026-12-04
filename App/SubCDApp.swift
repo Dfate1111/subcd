@@ -481,14 +481,34 @@ struct ContentView: View {
                             get: { config.useChakra },
                             set: { config.useChakra = $0; save() }))
 
-                        Text("读数：\(metrics.chakra >= 0 ? "\(metrics.chakra) / \(config.chakraCount)" : "未读到")")
+                        Text("左 \(pointsText(metrics.leftChakra))　·　右 \(pointsText(metrics.rightChakra))")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+
+                        Text("正在计时：\(pointsText(metrics.chakra)) / \(config.chakraCount)")
                             .font(.subheadline)
                             .foregroundColor(metrics.chakra >= 0 ? .green : .orange)
 
-                        Picker("我方血条在哪侧", selection: Binding(
+                        HStack {
+                            Text("我的游戏昵称")
+                                .font(.subheadline)
+                            Spacer()
+                            TextField("例如 妖猫", text: Binding(
+                                get: { config.myNickname },
+                                set: { config.myNickname = $0; save() }))
+                                .multilineTextAlignment(.trailing)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 150)
+                        }
+
+                        Text(sideHint)
+                            .font(.caption)
+                            .foregroundColor(metrics.mySide >= 0 ? .green : .secondary)
+
+                        Picker("手动指定（识别失败时兜底）", selection: Binding(
                             get: { config.chakraSide },
                             set: { config.chakraSide = $0; save() })) {
-                            Text("我在左（默认）").tag(1)
+                            Text("我在左").tag(1)
                             Text("我在右").tag(0)
                         }
                         .pickerStyle(.segmented)
@@ -628,6 +648,13 @@ struct ContentView: View {
                     if !metrics.reason.isEmpty {
                         metricRow("奥义点", value: metrics.chakra >= 0 ? "\(metrics.chakra) / \(config.chakraCount)" : "未读到",
                               hot: metrics.chakra >= 0)
+                    metricRow("左 / 右",
+                              value: "\(pointsText(metrics.leftChakra)) / \(pointsText(metrics.rightChakra))",
+                              hot: false)
+                    metricRow("我在", value: metrics.mySide >= 0
+                              ? (metrics.mySide == 0 ? "左" : "右")
+                              : "待识别",
+                              hot: metrics.mySide >= 0)
                     metricRow("上次触发", value: channelName(metrics.reason), hot: true)
                     }
                 } header: {
@@ -673,6 +700,23 @@ struct ContentView: View {
     }
 
     // MARK: 写入
+
+    private func pointsText(_ v: Int) -> String {
+        v >= 0 ? "\(v)" : "?"
+    }
+
+    /// 阵营提示。识别结果是唯一可信来源，手动选择只当兜底。
+    private var sideHint: String {
+        if metrics.mySide >= 0 {
+            let mine = metrics.mySide == 0 ? "左" : "右"
+            let opp = metrics.mySide == 0 ? "右" : "左"
+            return "已识别：你的昵称在\(mine)侧，正在计时\(opp)侧对手的点数"
+        }
+        if config.myNickname.trimmingCharacters(in: .whitespaces).isEmpty {
+            return "填上昵称后自动判定你在哪一侧（血条旁会显示玩家名）"
+        }
+        return "等待识别昵称…进对局后每 3 秒试一次"
+    }
 
     /// reason 在扩展里只记 ASCII 代号（要跨进程塞进通知名），这里翻成中文。
     /// 前缀 "!" 表示走的是「单帧即触发」路径，没有等帧数确认。
