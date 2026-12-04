@@ -62,7 +62,10 @@ struct CDConfig: Codable, Equatable {
 
     /// 判为「白亮」的通道阈值（R/G/B 全部 >= 该值）
     var whiteLevel: Int = 200
-    var whiteRatioMin: Double = 0.06
+    /// 白亮占比相对慢速基线的**跃升**门槛（不是绝对值门槛）。
+    /// 替身烟在深色地面上能把占比从 0.05 拉到 0.6，跃升 0.55 远高于 0.12；
+    /// 而站在浅色地面/S 级白地图上，常态白亮就有 0.4～0.5，跃升接近 0，不会误开表。
+    var whiteRatioMin: Double = 0.12
     var meanDiffMin: Double = 0.045
 
     // ── 通道 3/4：前景 + 位移（背景模型） ──
@@ -70,8 +73,8 @@ struct CDConfig: Codable, Equatable {
     /// 灰度与背景模型差多少算「前景像素」
     var fgPixelThreshold: Int = 22
 
-    /// 前景像素占比门槛（运动能量）
-    var fgRatioMin: Double = 0.10
+    /// 前景占比相对基线的跃升门槛（同样是跃升量，不是绝对值）
+    var fgRatioMin: Double = 0.20
 
     /// 前景质心位移门槛（归一化到 ROI 宽高，0.22 ≈ 横向跳 1/5 个 ROI）
     var fgShiftMin: Double = 0.22
@@ -87,17 +90,18 @@ struct CDConfig: Codable, Equatable {
 
     // ── 融合权重（谁更可信） ──
 
-    var wWhite: Double = 1.0
+    /// 白烟是替身最独有的特征，权重给到 2.0：它单独满分就能顶起大半分数
+    var wWhite: Double = 2.0
     var wDiff: Double = 1.0
     var wFg: Double = 0.8
     var wShift: Double = 1.0
     var wAudio: Double = 1.2
 
-    /// 触发所需融合分数。默认 2.0 ≈ 两个通道满分。
-    var fireLevel: Double = 2.0
+    /// 触发所需融合分数。默认 2.6 ≈ 白烟满分(2.0) + 任意一路及格。
+    var fireLevel: Double = 2.6
 
-    /// 单帧即触发的高置信门槛。默认 2.9 ≈ 三条通道同时满分。
-    var instantLevel: Double = 2.9
+    /// 单帧即触发的高置信门槛。默认 3.4 ≈ 白烟 + 帧差 + 位移全满。
+    var instantLevel: Double = 3.4
 
     /// 允许音频单独触发时的门槛（音频满分 1.2 > 1.0，所以能过）
     var audioSoloLevel: Double = 1.0
@@ -219,6 +223,11 @@ struct SubstituteCDState {
     private var lockLeft: Double = 0
     private var warmLeft: Double = 0
     private var hits: Int = 0
+    /// 白亮占比与前景占比的慢速基线。负数表示还没初始化。
+    /// 这两个指标看绝对值会误判（浅色地面、雪地、白地图常态就高于门槛），
+    /// 减去基线只看跃升量，才抓得住「突然冒出一团白烟」这个本体特征。
+    private var whiteBase: Double = -1
+    private var fgBase: Double = -1
 
     init(config: CDConfig = CDConfig(), fps: Double = 60) {
         self.config = config
@@ -237,6 +246,7 @@ struct SubstituteCDState {
         lastScore = 0; lastInstant = false
         isStaticWhite = false
         vWhite = 0; vDiff = 0; vFg = 0; vShift = 0; vAudio = 0
+        whiteBase = -1; fgBase = -1
     }
 
     /// 喂一帧，返回剩余 CD（秒）。
@@ -249,9 +259,14 @@ struct SubstituteCDState {
 
         // 1) 各通道 → 0..1
         //    门槛设在「刚好满分」，半门槛开始给分，这样弱信号也能累积
-        vWhite = CDMath.ramp(s.whiteRatio, cfg.whiteRatioMin * 0.5, cfg.whiteRatioMin)
+        if whiteBase < 0 { whiteBase = s.whiteRatio }
+        if fgBase < 0 { fgBase = s.fgRatio }
+        let whiteLift = max(0, s.whiteRatio - whiteBase)
+        let fgLift    = max(0, s.fgRatio    - fgBase)
+
+        vWhite = CDMath.ramp(whiteLift,    cfg.whiteRatioMin * 0.5, cfg.whiteRatioMin)
         vDiff  = CDMath.ramp(s.meanDiff,   cfg.meanDiffMin  * 0.5, cfg.meanDiffMin)
-        vFg    = CDMath.ramp(s.fgRatio,    cfg.fgRatioMin   * 0.5, cfg.fgRatioMin)
+        vFg    = CDMath.ramp(fgLift,       cfg.fgRatioMin   * 0.5, cfg.fgRatioMin)
         vShift = CDMath.ramp(s.fgShift,    cfg.fgShiftMin   * 0.5, cfg.fgShiftMin)
         vAudio = (cfg.useAudio && s.audioSpike) ? 1.0 : 0.0
 
@@ -282,8 +297,12 @@ struct SubstituteCDState {
         lastInstant = score >= cfg.instantLevel
 
         // 3) 三条触发路径
-        let passed = score >= cfg.fireLevel
-            || (cfg.audioSoloTrigger && vAudio >= 1 && score >= cfg.audioSoloLevel)
+        //    替身必有白烟。白亮通道不在场时画面再热闹也不开表——普通攻击、
+        //    走位、放个小技能都能把帧差和位移顶满，只有白烟能把白亮跃升顶满。
+        //    这一条是「随便攻击两下就重置」的直接解药。
+        let whitePresent = vWhite >= 0.35
+        let audioOnly = cfg.audioSoloTrigger && vAudio >= 1 && score >= cfg.audioSoloLevel
+        let passed = audioOnly || (whitePresent && score >= cfg.fireLevel)
 
         hits = passed ? hits + 1 : 0
 
@@ -310,6 +329,13 @@ struct SubstituteCDState {
         if warmLeft > 0 { warmLeft = max(0, warmLeft - frame) }
         if lockLeft > 0 { lockLeft = max(0, lockLeft - frame) }
         if remaining > 0 { remaining = max(0, remaining - frame) }
+
+        // 基线只在「没开表、不在预热」时缓慢跟随。让烟本身参与基线更新的话，
+        // 一团持续七八帧的白烟会把基线抬上去，下一刀就抓不到了。
+        if !fire && warmLeft <= 0 {
+            whiteBase = whiteBase * 0.98 + s.whiteRatio * 0.02
+            fgBase    = fgBase    * 0.98 + s.fgRatio    * 0.02
+        }
         return remaining
     }
 
