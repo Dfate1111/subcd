@@ -198,7 +198,7 @@ struct ContentView: View {
                         Spacer()
                         Text("帧 #\(pip.sentFrames)")
                             .monospacedDigit()
-                            .foregroundStyle(pip.sentFrames > 0 ? .secondary : .red)
+                            .foregroundStyle(pip.sentFrames > 0 ? Color.secondary : Color.red)
                     }
                     .font(.caption)
                 } header: {
