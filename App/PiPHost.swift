@@ -44,14 +44,15 @@ final class PiPFrameRenderer {
     func enqueue(into layer: AVSampleBufferDisplayLayer,
                  remaining: Double,
                  cdSeconds: Double,
-                 connected: Bool = true) {
+                 connected: Bool = true,
+                 score: Double = 0) {
         guard let pool else { return }
 
         var pbOut: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pbOut) == kCVReturnSuccess,
               let pb = pbOut else { return }
 
-        draw(into: pb, remaining: remaining, cdSeconds: cdSeconds, connected: connected)
+        draw(into: pb, remaining: remaining, cdSeconds: cdSeconds, connected: connected, score: score)
 
         if format == nil {
             var f: CMFormatDescription?
@@ -88,7 +89,8 @@ final class PiPFrameRenderer {
         layer.enqueue(sb)
     }
 
-    private func draw(into pb: CVPixelBuffer, remaining: Double, cdSeconds: Double, connected: Bool) {
+    private func draw(into pb: CVPixelBuffer, remaining: Double, cdSeconds: Double,
+                      connected: Bool, score: Double) {
         CVPixelBufferLockBaseAddress(pb, [])
         defer { CVPixelBufferUnlockBaseAddress(pb, []) }
 
@@ -162,8 +164,19 @@ final class PiPFrameRenderer {
         ]
         let str = NSAttributedString(string: text, attributes: attrs)
         let size = str.size()
-        str.draw(at: CGPoint(x: (CGFloat(w) - size.width) / 2,
-                             y: (CGFloat(h) - size.height) / 2))
+        let top = (CGFloat(h) - size.height) / 2 - (connected && ready ? 8 : 0)
+        str.draw(at: CGPoint(x: (CGFloat(w) - size.width) / 2, y: top))
+
+        // 接上了但没触发时，把实时分数打在下面。
+        // 游戏里只能看到这一小块，没有这个数字就没法判断「到底在检测没有」。
+        if connected && ready {
+            let sub = NSAttributedString(
+                string: String(format: "%.1f", score),
+                attributes: [.font: UIFont.monospacedDigitSystemFont(ofSize: 22, weight: .semibold),
+                             .foregroundColor: UIColor.white.withAlphaComponent(0.55)])
+            let ss = sub.size()
+            sub.draw(at: CGPoint(x: (CGFloat(w) - ss.width) / 2, y: top + size.height + 2))
+        }
         UIGraphicsPopContext()
     }
 }
@@ -181,6 +194,12 @@ final class PiPHost: NSObject, ObservableObject {
     private var ticker: Timer?
 
     private var currentRemaining: Double = 0
+    private var score: Double = 0
+    /// 倒计时锚点：收到一次「还剩 N 秒」就记下时刻，之后本地按时间自己走。
+    /// 不靠 10fps 的推送喂数值——推送 5Hz 而画面 10fps，直接显示会把倒计时
+    /// 跳成一格一格的；而且主 App 在后台时推送频率会被压，锚点法更稳。
+    private var anchorTime = Date()
+    private var anchorValue: Double = 0
     private var cdSeconds: Double = CDMath.defaultCD
     private var connected = false
     private var attached = false
@@ -212,17 +231,42 @@ final class PiPHost: NSObject, ObservableObject {
         ticker?.invalidate()
         ticker = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             guard let self else { return }
-            self.currentRemaining = SharedStore.readRemaining()
+            // 锚点递减：收到触发时记的时刻和秒数，之后自己跑，不再读任何缓存。
+            let elapsed = Date().timeIntervalSince(self.anchorTime)
+            self.currentRemaining = max(0, self.anchorValue - elapsed)
             self.renderer.enqueue(into: self.displayLayer,
                                   remaining: self.currentRemaining,
                                   cdSeconds: self.cdSeconds,
-                                  connected: self.connected)
+                                  connected: self.connected,
+                                  score: self.score)
         }
         RunLoop.main.add(ticker!, forMode: .common)
     }
 
+    /// 扩展检测到替身时由外部注入「还剩几秒」。只在数值真的变了时重置锚点，
+    /// 否则每 0.2 秒一次的推送会把倒计时钉死在起点。
+    func setRemaining(_ v: Double) {
+        let now = Date()
+        if v > 0.001 {
+            let projected = max(0, anchorValue - now.timeIntervalSince(anchorTime))
+            // 新触发（跳回接近满 CD）或明显偏离，才认作新的一次
+            if projected <= 0.001 || abs(v - projected) > 0.6 {
+                anchorValue = v
+                anchorTime = now
+            }
+        } else {
+            anchorValue = 0
+            anchorTime = now
+        }
+    }
+
     func setConnected(_ on: Bool) {
         connected = on
+    }
+
+    /// 实时融合分数，未触发时显示在 READY 下面。
+    func setScore(_ v: Double) {
+        score = v
     }
 
     func setCD(_ seconds: Double) {
