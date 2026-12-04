@@ -49,6 +49,14 @@ final class SampleHandler: RPBroadcastSampleHandler {
         lastFrameTime = CACurrentMediaTime()
         lastPublish = CACurrentMediaTime()
 
+        // 两端各开自己那口回环端口：Darwin 通知在扩展进程里经常发不出去，
+        // 本地 TCP 才是真正稳定的那条线。
+        BusRoute.peerPort = BusRoute.appListen
+        BusTCP.startServer(port: BusRoute.extListen) { [weak self] line in
+            guard let self, let parts = SharedBus.split(line: line) else { return }
+            DispatchQueue.main.async { self.handleBus(parts.0, parts.1) }
+        }
+
         startListening()
 
         // 告诉主 App「扩展起来了」
