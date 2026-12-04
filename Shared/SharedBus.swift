@@ -47,21 +47,12 @@ enum SharedBus {
     /// 指标上报（扩展 → 主 App）。用紧凑竖线分隔而不是 JSON：
     /// 5Hz 跑 JSONEncoder 的分配开销没必要，而字符串拼接几乎不花钱。
     static func postMetrics(_ m: SharedStore.Metrics) {
-        let f = { (v: Double) in String(format: "%.4f", v) }
         let parts = [
-            f(m.white), f(m.diff), f(m.fgRatio), f(m.fgShift),
-            f(m.audioDb), f(m.bandRatio),
-            m.audioSpike ? "1" : "0",
-            f(m.score),
-            m.audioAlive ? "1" : "0",
-            m.reason.isEmpty ? "-" : m.reason,
-            String(m.fmt),
-            f(m.luma),
             String(m.chakra),
-            f(m.templateScore),
             String(m.leftChakra),
             String(m.rightChakra),
-            String(m.mySide)
+            String(m.mySide),
+            m.reason.isEmpty ? "-" : m.reason
         ]
         post("metrics", parts.joined(separator: "|"))
     }
@@ -138,25 +129,12 @@ enum SharedBus {
 
     static func metrics(fromPayload payload: String) -> SharedStore.Metrics? {
         let p = payload.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
-        guard p.count >= 10 else { return nil }
-        let d = { (i: Int) in Double(p[i]) ?? 0 }
+        guard p.count >= 4 else { return nil }
         return SharedStore.Metrics(
-            white: d(0),
-            diff: d(1),
-            fgRatio: d(2),
-            fgShift: d(3),
-            audioDb: d(4),
-            bandRatio: d(5),
-            audioSpike: p[6] == "1",
-            score: d(7),
-            reason: p[9] == "-" ? "" : p[9],
-            audioAlive: p[8] == "1",
-            luma: p.count >= 12 ? (Double(p[11]) ?? 0) : 0,
-            fmt: p.count >= 12 ? (Int(p[10]) ?? 0) : 0,
-            chakra: p.count >= 13 ? (Int(p[12]) ?? -1) : -1,
-            templateScore: p.count >= 14 ? (Double(p[13]) ?? 0) : 0,
-            leftChakra: p.count >= 15 ? (Int(p[14]) ?? -1) : -1,
-            rightChakra: p.count >= 16 ? (Int(p[15]) ?? -1) : -1,
-            mySide: p.count >= 17 ? (Int(p[16]) ?? -1) : -1)
+            chakra: Int(p[0]) ?? -1,
+            leftChakra: Int(p[1]) ?? -1,
+            rightChakra: Int(p[2]) ?? -1,
+            mySide: Int(p[3]) ?? -1,
+            reason: p.count >= 5 ? (p[4] == "-" ? "" : p[4]) : "")
     }
 }
