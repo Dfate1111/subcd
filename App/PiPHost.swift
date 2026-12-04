@@ -23,33 +23,31 @@ final class PiPFrameRenderer {
 
     private let w = 320
     private let h = 180
-    private var pool: CVPixelBufferPool?
     private var format: CMFormatDescription?
     private var pts = CMTime(value: 0, timescale: 600)
 
-    init() {
-        let attrs: [CFString: Any] = [
-            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferWidthKey: w,
-            kCVPixelBufferHeightKey: h,
-            kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
-            kCVPixelBufferCGImageCompatibilityKey: true,
-            kCVPixelBufferCGBitmapContextCompatibilityKey: true
-        ]
-        var p: CVPixelBufferPool?
-        CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &p)
-        pool = p
-    }
+    // 每帧现建 buffer，不复用 CVPixelBufferPool。displayLayer 会一直持有排队中的
+    // sample buffer 直到它上屏，pool 里那两三个 buffer 很快被占满，
+    // CVPixelBufferPoolCreatePixelBuffer 之后就一直返回失败——画面于是永远停在
+    // attach 时画的第一帧（READY 0.0）。320×180 一帧才 225KB，10fps 完全扛得住。
+    private let pbAttrs: CFDictionary = [
+        kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+        kCVPixelBufferWidthKey: 320,
+        kCVPixelBufferHeightKey: 180,
+        kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
+        kCVPixelBufferCGImageCompatibilityKey: true,
+        kCVPixelBufferCGBitmapContextCompatibilityKey: true
+    ] as CFDictionary
 
     func enqueue(into layer: AVSampleBufferDisplayLayer,
                  remaining: Double,
                  cdSeconds: Double,
                  connected: Bool = true,
                  score: Double = 0) {
-        guard let pool else { return }
-
         var pbOut: CVPixelBuffer?
-        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pbOut) == kCVReturnSuccess,
+        guard CVPixelBufferCreate(kCFAllocatorDefault, w, h,
+                                  kCVPixelFormatType_32BGRA,
+                                  pbAttrs, &pbOut) == kCVReturnSuccess,
               let pb = pbOut else { return }
 
         draw(into: pb, remaining: remaining, cdSeconds: cdSeconds, connected: connected, score: score)
@@ -285,10 +283,22 @@ final class PiPHost: NSObject, ObservableObject {
             lastError = "音频会话启动失败：\(error.localizedDescription)"
         }
 
+        // 关键：切到游戏后系统会把「没在放音频」的 App 挂起，挂起后这里的
+        // 10fps 定时器就停了，小窗只能冻在最后一帧。灌一段静音让 App 一直
+        // 有后台执行权，画中画才能真正跟着倒计时走。
+        SilentKeeper.shared.start()
+
         guard let pipController else {
             lastError = "PiP 控制器未初始化，先 attach 到视图"
             return
         }
+        // 内联画面必须先真的出过一帧，isPictureInPicturePossible 才会是 true。
+        renderer.enqueue(into: displayLayer,
+                         remaining: currentRemaining,
+                         cdSeconds: cdSeconds,
+                         connected: connected,
+                         score: score)
+
         if pipController.isPictureInPicturePossible {
             pipController.startPictureInPicture()
         } else {
