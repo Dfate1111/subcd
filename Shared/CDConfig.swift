@@ -142,7 +142,11 @@ struct CDConfig: Codable, Equatable {
     var chakraCount: Int = 4
 
     /// 监视哪一侧：0 = 左（我方），1 = 右（对方）。默认盯对方。
-    var chakraSide: Int = 1
+    /// 读哪一侧的奥义点：0 = 左（对手在左），1 = 右（对手在右）。
+    /// 判不准就留空让 myNickname 自动判定，别手动猜。
+    var chakraSide: Int = 0
+    /// 自己的游戏昵称。血条旁会显示玩家名，读到它就知道哪条血条是自己的。
+    var myNickname: String = "妖猫"
 
     // ── 通道 7：替身音效模板 ──
 
@@ -182,6 +186,7 @@ struct CDConfig: Codable, Equatable {
         case chakraStepX = "chakraStepX2", chakraRightX = "chakraRightX2"
         case chakraRadius, chakraLevel = "chakraLevel2", chakraCount = "chakraCount2"
         case chakraSide
+        case myNickname
         case useTemplate, templateMinScore
         case fireLevel, instantLevel, audioSoloLevel
         case roiX, roiY, roiW, roiH
@@ -223,6 +228,7 @@ struct CDConfig: Codable, Equatable {
         chakraLevel = try c.decodeIfPresent(Int.self, forKey: .chakraLevel) ?? d.chakraLevel
         chakraCount = try c.decodeIfPresent(Int.self, forKey: .chakraCount) ?? d.chakraCount
         chakraSide = try c.decodeIfPresent(Int.self, forKey: .chakraSide) ?? d.chakraSide
+        myNickname = try c.decodeIfPresent(String.self, forKey: .myNickname) ?? d.myNickname
         useTemplate = try c.decodeIfPresent(Bool.self, forKey: .useTemplate) ?? d.useTemplate
         templateMinScore = try c.decodeIfPresent(Double.self, forKey: .templateMinScore) ?? d.templateMinScore
         roiX = try c.decodeIfPresent(Double.self, forKey: .roiX) ?? d.roiX
@@ -562,6 +568,12 @@ enum SharedStore {
         var chakra: Int = -1
         /// 音效模板相似度 0..1
         var templateScore: Double = 0
+        /// 左侧那排奥义点（给用户核对哪边是自己）
+        var leftChakra: Int = -1
+        /// 右侧那排奥义点
+        var rightChakra: Int = -1
+        /// 自动判定出来的「我方在左(0)/在右(1)」，-1 表示还没判定出来
+        var mySide: Int = -1
     }
 
     static func writeMetrics(_ m: Metrics) {
