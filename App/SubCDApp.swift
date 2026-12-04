@@ -63,9 +63,16 @@ final class BusBridge: ObservableObject {
     @Published var learnedSamples: Int = 0
     /// 自动学习成功次数（界面拿它来顺手打开模板开关）
     @Published var autoLearnedCount: Int = 0
+    /// 正在做左右识别
+    @Published var sideCalibrating: Bool = false
+    /// 识别出来的「我方」在哪一侧：0 左 / 1 右 / -1 未知
+    @Published var detectedMineSide: Int = -1
+    /// 识别结果的说明文字
+    @Published var sideCalibResult: String = ""
 
     private var lastAlive: Date?
     private var captureDeadline: Date?
+    private var sideCalibDeadline: Date?
 
     init() {
         hasTemplate = SharedStore.hasTemplate()
@@ -123,9 +130,29 @@ final class BusBridge: ObservableObject {
             learnedSamples = Int(payload) ?? 0
         case "capturefail":
             capturing = false
+        case "sidelisten":
+            sideCalibrating = true
+            sideCalibDeadline = Date().addingTimeInterval(13.0)
+        case "side":
+            sideCalibrating = false
+            sideCalibDeadline = nil
+            detectedMineSide = Int(payload) ?? -1
+            sideCalibResult = (detectedMineSide == 0) ? "已识别：我方在左侧" : "已识别：我方在右侧"
+        case "sidefail":
+            sideCalibrating = false
+            sideCalibDeadline = nil
+            sideCalibResult = "没看到点数变化。请在对局中放一次替身再试，或直接手动选左右。"
         default:
             break
         }
+    }
+
+    /// 让扩展开一个 12 秒的对比窗口，这期间玩家放一次替身就能定出我方在哪侧。
+    func startSideCalib() {
+        sideCalibResult = "正在观察，请在对局里放一次替身…"
+        sideCalibrating = true
+        sideCalibDeadline = Date().addingTimeInterval(13.0)
+        SharedBus.post("sidecalib")
     }
 
     /// 让扩展开录。4 秒后扩展自己收尾并存模板，然后推 "captured" 回来。
@@ -148,6 +175,9 @@ final class BusBridge: ObservableObject {
     func tick() {
         if capturing, let d = captureDeadline, Date() > d {
             capturing = false
+        }
+        if sideCalibrating, let d = sideCalibDeadline, Date() > d {
+            sideCalibrating = false
         }
         guard let lastAlive else {
             connected = false
@@ -455,13 +485,29 @@ struct ContentView: View {
                             .font(.subheadline)
                             .foregroundColor(metrics.chakra >= 0 ? .green : .orange)
 
-                        Picker("监视哪一侧", selection: Binding(
+                        Picker("监视哪一侧（对方在哪）", selection: Binding(
                             get: { config.chakraSide },
                             set: { config.chakraSide = $0; save() })) {
-                            Text("左（我方）").tag(0)
-                            Text("右（对方）").tag(1)
+                            Text("对方在左").tag(0)
+                            Text("对方在右").tag(1)
                         }
                         .pickerStyle(.segmented)
+
+                        Button {
+                            bus.startSideCalib()
+                        } label: {
+                            HStack {
+                                Image(systemName: "arrow.left.arrow.right.circle")
+                                Text(bus.sideCalibrating ? "观察中…放一次替身" : "自动识别我方在哪侧")
+                            }
+                        }
+                        .disabled(!bus.connected)
+
+                        if !bus.sideCalibResult.isEmpty {
+                            Text(bus.sideCalibResult)
+                                .font(.caption)
+                                .foregroundColor(bus.detectedMineSide >= 0 ? .green : .secondary)
+                        }
 
                         sliderRow("第一点 X", value: Binding(
                             get: { config.chakraX },
@@ -633,6 +679,12 @@ struct ContentView: View {
                     config.useTemplate = true
                     save()
                 }
+            }
+            .onChange(of: bus.detectedMineSide) { _, mine in
+                // 识别出我方在哪侧，监视的自然是另一侧
+                guard mine == 0 || mine == 1 else { return }
+                config.chakraSide = (mine == 0) ? 1 : 0
+                save()
             }
         }
     }
