@@ -41,14 +41,17 @@ final class PiPFrameRenderer {
         pool = p
     }
 
-    func enqueue(into layer: AVSampleBufferDisplayLayer, remaining: Double, cdSeconds: Double) {
+    func enqueue(into layer: AVSampleBufferDisplayLayer,
+                 remaining: Double,
+                 cdSeconds: Double,
+                 connected: Bool = true) {
         guard let pool else { return }
 
         var pbOut: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pbOut) == kCVReturnSuccess,
               let pb = pbOut else { return }
 
-        draw(into: pb, remaining: remaining, cdSeconds: cdSeconds)
+        draw(into: pb, remaining: remaining, cdSeconds: cdSeconds, connected: connected)
 
         if format == nil {
             var f: CMFormatDescription?
@@ -85,7 +88,7 @@ final class PiPFrameRenderer {
         layer.enqueue(sb)
     }
 
-    private func draw(into pb: CVPixelBuffer, remaining: Double, cdSeconds: Double) {
+    private func draw(into pb: CVPixelBuffer, remaining: Double, cdSeconds: Double, connected: Bool) {
         CVPixelBufferLockBaseAddress(pb, [])
         defer { CVPixelBufferUnlockBaseAddress(pb, []) }
 
@@ -135,11 +138,27 @@ final class PiPFrameRenderer {
 
         // 文字
         UIGraphicsPushContext(ctx)
-        let text = ready ? "READY" : String(format: "%.1f", remaining)
-        let fontSize: CGFloat = ready ? 44 : 66
+        let text: String
+        let fontSize: CGFloat
+        let textColor: UIColor
+        if !connected {
+            // 扩展没在推数据：明确区分「没接上」和「接上了但没触发」，
+            // 否则永远显示 READY，用户没法判断是哪一种。
+            text = "NO SIG"
+            fontSize = 30
+            textColor = UIColor.white.withAlphaComponent(0.45)
+        } else if ready {
+            text = "READY"
+            fontSize = 44
+            textColor = accent
+        } else {
+            text = String(format: "%.1f", remaining)
+            fontSize = 66
+            textColor = accent
+        }
         let attrs: [NSAttributedString.Key: Any] = [
             .font: UIFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .heavy),
-            .foregroundColor: accent
+            .foregroundColor: textColor
         ]
         let str = NSAttributedString(string: text, attributes: attrs)
         let size = str.size()
@@ -163,6 +182,7 @@ final class PiPHost: NSObject, ObservableObject {
 
     private var currentRemaining: Double = 0
     private var cdSeconds: Double = CDMath.defaultCD
+    private var connected = false
     private var attached = false
 
     // MARK: 装配
@@ -195,9 +215,14 @@ final class PiPHost: NSObject, ObservableObject {
             self.currentRemaining = SharedStore.readRemaining()
             self.renderer.enqueue(into: self.displayLayer,
                                   remaining: self.currentRemaining,
-                                  cdSeconds: self.cdSeconds)
+                                  cdSeconds: self.cdSeconds,
+                                  connected: self.connected)
         }
         RunLoop.main.add(ticker!, forMode: .common)
+    }
+
+    func setConnected(_ on: Bool) {
+        connected = on
     }
 
     func setCD(_ seconds: Double) {
