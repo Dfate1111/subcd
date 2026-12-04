@@ -43,7 +43,7 @@ final class PiPFrameRenderer {
                  remaining: Double,
                  cdSeconds: Double,
                  connected: Bool = true,
-                 score: Double = 0,
+                 points: Int = -1,
                  tick: Int = 0,
                  debug: String = "") {
         var pbOut: CVPixelBuffer?
@@ -52,7 +52,7 @@ final class PiPFrameRenderer {
                                   pbAttrs, &pbOut) == kCVReturnSuccess,
               let pb = pbOut else { return }
 
-        draw(into: pb, remaining: remaining, cdSeconds: cdSeconds, connected: connected, score: score, tick: tick, debug: debug)
+        draw(into: pb, remaining: remaining, cdSeconds: cdSeconds, connected: connected, points: points, tick: tick, debug: debug)
 
         if format == nil {
             var f: CMFormatDescription?
@@ -98,7 +98,7 @@ final class PiPFrameRenderer {
     }()
 
     private func draw(into pb: CVPixelBuffer, remaining: Double, cdSeconds: Double,
-                      connected: Bool, score: Double, tick: Int, debug: String) {
+                      connected: Bool, points: Int, tick: Int, debug: String) {
         CVPixelBufferLockBaseAddress(pb, [])
         defer { CVPixelBufferUnlockBaseAddress(pb, []) }
 
@@ -179,7 +179,7 @@ final class PiPFrameRenderer {
         // 游戏里只能看到这一小块，没有这个数字就没法判断「到底在检测没有」。
         if connected && ready {
             let sub = NSAttributedString(
-                string: String(format: "%.1f", score),
+                string: points >= 0 ? "\(points)" : "--",
                 attributes: [.font: UIFont.monospacedDigitSystemFont(ofSize: 22, weight: .semibold),
                              .foregroundColor: UIColor.white.withAlphaComponent(0.55)])
             let ss = sub.size()
@@ -229,7 +229,8 @@ final class PiPHost: NSObject, ObservableObject {
     private(set) var sentFrames = 0
     /// setRemaining 被调用的次数，画在左下角。
     private var pushCount = 0
-    private var score: Double = 0
+    /// 对手那排的读数，PiP 里直接显示，用来判断检测到底在不在跑
+    private var points: Int = -1
     /// 倒计时锚点：收到一次「还剩 N 秒」就记下时刻，之后本地按时间自己走。
     /// 不靠 10fps 的推送喂数值——推送 5Hz 而画面 10fps，直接显示会把倒计时
     /// 跳成一格一格的；而且主 App 在后台时推送频率会被压，锚点法更稳。
@@ -297,7 +298,7 @@ final class PiPHost: NSObject, ObservableObject {
                                   remaining: self.currentRemaining,
                                   cdSeconds: self.cdSeconds,
                                   connected: self.connected,
-                                  score: self.score,
+                                  points: self.points,
                                   tick: self.sentFrames,
                                   debug: dbg)
         }
@@ -322,8 +323,8 @@ final class PiPHost: NSObject, ObservableObject {
     }
 
     /// 实时融合分数，未触发时显示在 READY 下面。
-    func setScore(_ v: Double) {
-        score = v
+    func setPoints(_ v: Int) {
+        points = v
     }
 
     func setCD(_ seconds: Double) {
@@ -360,7 +361,7 @@ final class PiPHost: NSObject, ObservableObject {
                          remaining: currentRemaining,
                          cdSeconds: cdSeconds,
                          connected: connected,
-                         score: score,
+                         points: points,
                          tick: sentFrames)
 
         attemptStart(retries: 8)
