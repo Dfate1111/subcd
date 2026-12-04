@@ -110,21 +110,51 @@ enum ChakraScanner {
 
     /// 计算每个点中心的像素坐标。右侧的点是**从右往左**排的（第一颗最靠右），
     /// 这点和 PC 端工具一致：右方第一豆 1708、第六豆 1555，横坐标递减。
+    ///
+    /// 关键：ReplayKit 在横屏游戏里给的缓冲其实是**竖屏的**（实测 884×1920），
+    /// 游戏画面在里面旋转了 90°。所以屏幕归一化坐标不能直接乘宽高，
+    /// 必须先按 rotation 做一次转置映射，否则读到的完全不是那一排点。
     private static func dotCenters(side: Int, count: Int, config: CDConfig,
                                    width: Int, height: Int) -> [(Int, Int)] {
-        let fw = Double(width), fh = Double(height)
-        let cy = Int(config.chakraY * fh)
-        let step = config.chakraStepX * fw
-        let first = (side == 1) ? config.chakraRightX * fw : config.chakraX * fw
+        // 缓冲本身就是横的（宽 > 高）就不存在旋转
+        let rot = (width > height) ? 0 : config.screenRotation
+        let step = config.chakraStepX
+        let firstNorm = (side == 1) ? config.chakraRightX : config.chakraX
         let dir: Double = (side == 1) ? -1 : 1
 
         var out: [(Int, Int)] = []
         for i in 0..<count {
-            let cx = Int((first + dir * step * Double(i)).rounded())
+            let nx = firstNorm + dir * step * Double(i)
+            let (cx, cy) = bufferXY(nx: nx, ny: config.chakraY, rotation: rot,
+                                    width: width, height: height)
             guard cx >= 0, cx < width, cy >= 0, cy < height else { return [] }
             out.append((cx, cy))
         }
         return out
+    }
+
+    /// 屏幕归一化坐标 → 缓冲像素坐标。
+    /// 屏幕左上为 (0,0)；rotation 表示「缓冲里那幅图要转多少度才正过来」。
+    private static func bufferXY(nx: Double, ny: Double, rotation: Int,
+                                 width: Int, height: Int) -> (Int, Int) {
+        let w = Double(width), h = Double(height)
+        let x: Double
+        let y: Double
+        switch rotation {
+        case 90:
+            x = ny * w
+            y = (1 - nx) * h
+        case 180:
+            x = (1 - nx) * w
+            y = (1 - ny) * h
+        case 270:
+            x = (1 - ny) * w
+            y = nx * h
+        default:
+            x = nx * w
+            y = ny * h
+        }
+        return (Int(x.rounded()), Int(y.rounded()))
     }
 
     /// 每通道独立判区间——参考实现就是这么判的（不是欧氏距离），
