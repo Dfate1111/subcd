@@ -112,6 +112,9 @@ struct SubstituteCDState {
     /// 点那么大一块而判定只看中心 3×3，光标、特效、血条阴影扫过去都会闪一下。
     private var candidateChakra: Int = -1
     private var candidateHits: Int = 0
+    /// 连续几帧读到「比基准少 2 点以上」。奥义扣 4 点是合法的，所以攒够 3 帧
+    /// 就得承认新基准，不然点被遮住一次之后就再也开不了表。
+    private var dropHits: Int = 0
 
     init(config: CDConfig) {
         self.config = config
@@ -126,6 +129,9 @@ struct SubstituteCDState {
         lastChakra = -1
         chakraPoints = -1
         lockLeft = 0
+        candidateChakra = -1
+        candidateHits = 0
+        dropHits = 0
     }
 
     /// 每帧调用。chakra 为对手那排的读数，-1 表示没读到。
@@ -156,17 +162,45 @@ struct SubstituteCDState {
         guard candidateHits >= 2 else { return remaining }
 
         let prev = lastChakra
-        lastChakra = chakra
 
-        guard prev >= 0, warmLeft <= 0, lockLeft <= 0 else { return remaining }
-
-        // 替身固定扣 1 点；扣 2 点以上是奥义，不认
-        if chakra == prev - 1 {
-            remaining = config.cdSeconds
-            lockLeft = config.lockSeconds
-            triggerCount += 1
-            lastFireReason = "C"
+        // 这一段的判据是照着那套 PC 工具的思路做的：它不做「数几个亮」，
+        // 而是把整排豆的状态拼成一个组合，只有组合落在合法形态上才更新点数，
+        // 对不上就整帧丢弃。这里等价实现，顺序如下：
+        //   降 1        → 替身，开表
+        //   升任意      → 点数回了，跟上基准
+        //   降 2 及以上 → 奥义或脏帧，先不动；连续 3 帧都这样才承认（否则点被
+        //                 技能特效盖住一次就再也不会开表了）
+        if prev < 0 {
+            lastChakra = chakra
+            dropHits = 0
+            return remaining
         }
+        if chakra >= prev {
+            lastChakra = chakra
+            dropHits = 0
+            return remaining
+        }
+        if chakra < prev - 1 {
+            dropHits += 1
+            if dropHits >= 3 {
+                lastChakra = chakra
+                dropHits = 0
+            }
+            return remaining
+        }
+
+        // chakra == prev - 1
+        dropHits = 0
+        guard warmLeft <= 0, lockLeft <= 0 else {
+            lastChakra = chakra
+            return remaining
+        }
+
+        lastChakra = chakra
+        remaining = config.cdSeconds
+        lockLeft = config.lockSeconds
+        triggerCount += 1
+        lastFireReason = "C"
 
         return remaining
     }
