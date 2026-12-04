@@ -455,40 +455,48 @@ struct ContentView: View {
                             .font(.subheadline)
                             .foregroundColor(metrics.chakra >= 0 ? .green : .orange)
 
-                        sliderRow("框 X", value: Binding(
+                        Picker("监视哪一侧", selection: Binding(
+                            get: { config.chakraSide },
+                            set: { config.chakraSide = $0; save() })) {
+                            Text("左（我方）").tag(0)
+                            Text("右（对方）").tag(1)
+                        }
+                        .pickerStyle(.segmented)
+
+                        sliderRow("第一点 X", value: Binding(
                             get: { config.chakraX },
                             set: { config.chakraX = $0; save() }),
-                            range: 0...0.95, step: 0.01, fmt: "%.2f")
+                            range: 0...0.95, step: 0.002, fmt: "%.3f")
 
-                        sliderRow("框 Y", value: Binding(
+                        sliderRow("对方第一点 X", value: Binding(
+                            get: { config.chakraRightX },
+                            set: { config.chakraRightX = $0; save() }),
+                            range: 0...0.95, step: 0.002, fmt: "%.3f")
+
+                        sliderRow("点 Y", value: Binding(
                             get: { config.chakraY },
                             set: { config.chakraY = $0; save() }),
-                            range: 0...0.95, step: 0.01, fmt: "%.2f")
+                            range: 0...0.30, step: 0.002, fmt: "%.3f")
 
-                        sliderRow("框宽", value: Binding(
-                            get: { config.chakraW },
-                            set: { config.chakraW = $0; save() }),
-                            range: 0.05...0.95, step: 0.01, fmt: "%.2f")
+                        sliderRow("点间距 X", value: Binding(
+                            get: { config.chakraStepX },
+                            set: { config.chakraStepX = $0; save() }),
+                            range: 0.005...0.060, step: 0.0005, fmt: "%.4f")
 
-                        sliderRow("框高", value: Binding(
-                            get: { config.chakraH },
-                            set: { config.chakraH = $0; save() }),
-                            range: 0.01...0.30, step: 0.01, fmt: "%.2f")
+                        sliderRow("采样半径", value: Binding(
+                            get: { config.chakraRadius },
+                            set: { config.chakraRadius = $0; save() }),
+                            range: 0.001...0.020, step: 0.0005, fmt: "%.4f")
 
                         sliderRow("点亮度门槛", value: Binding(
                             get: { Double(config.chakraLevel) },
                             set: { config.chakraLevel = Int($0); save() }),
-                            range: 80...250, step: 5, fmt: "%.0f")
-
-                        sliderRow("点内亮像素占比", value: Binding(
-                            get: { config.chakraLitRatio },
-                            set: { config.chakraLitRatio = $0; save() }),
-                            range: 0.05...0.70, step: 0.01, fmt: "%.2f")
+                            range: 40...250, step: 5, fmt: "%.0f")
                     }
                 } header: {
                     Text("7 · 奥义点通道")
                 } footer: {
-                    Text("替身固定扣 1 点、奥义扣 4 点，所以「恰好少 1 点」几乎等于对面用了替身。这是确定性信号，一旦读到就不等视觉投票，当帧开表。框要对准对方的奥义点那一排；读数应稳稳显示 3 / 4 或 4 / 4，跳动说明框偏了或门槛太低。")
+                    Text("替身固定扣 1 点、奥义扣 4 点，所以「恰好少 1 点」几乎等于对面用了替身。这是确定性信号，一旦读到就不等视觉投票，当帧开表。\n\n只读四颗点的中心颜色，不做整屏统计：点位在血条正下方那一排菱形上（横屏时对方在画面右侧偏上，y 约 0.07）。读数应稳稳显示 4 / 4 或 3 / 4；对手放一次替身会跳到 3 / 4，放奥义会一次跳掉 4 点（这种情况不触发）。读数老是 0 / 4 说明门槛太高或 X 偏了，读数恒 4 / 4 且从不变化说明点位落在背景上。")
                         .font(.caption2)
                 }
 
