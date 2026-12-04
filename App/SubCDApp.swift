@@ -401,6 +401,12 @@ struct ContentView: View {
                               hot: metrics.fgRatio >= config.fgRatioMin)
                     metricRow("质心位移", value: String(format: "%.3f", metrics.fgShift),
                               hot: metrics.fgShift >= config.fgShiftMin)
+                    // 两条诊断：亮度贴 0 = 拿到黑帧；格式不是 BGRA = 走了 CIImage 兜底。
+                    // 单通道全零而画面其实在动，基本就是这两件事之一。
+                    metricRow("画面亮度", value: String(format: "%.0f / 255", metrics.luma),
+                              hot: metrics.luma < 20)
+                    metricRow("帧格式", value: metrics.fmt == 0 ? "—" : fourCC(metrics.fmt),
+                              hot: metrics.fmt != 0 && metrics.fmt != 0x42475241)
 
                     metricRow("综合分数",
                               value: String(format: "%.2f / %.1f", metrics.score, config.fireLevel),
@@ -463,6 +469,16 @@ struct ContentView: View {
         let names = ["W": "白亮", "D": "帧差", "F": "前景", "S": "位移", "A": "音频"]
         let n = names[body] ?? body
         return instant ? "\(n)（即时）" : n
+    }
+
+    /// 把 FourCC 数字化回可读的四个字符，例如 0x42475241 → "BGRA"。
+    private func fourCC(_ v: Int) -> String {
+        let bytes = [UInt8((v >> 24) & 0xFF),
+                     UInt8((v >> 16) & 0xFF),
+                     UInt8((v >> 8) & 0xFF),
+                     UInt8(v & 0xFF)]
+        let s = String(bytes: bytes, encoding: .ascii) ?? "????"
+        return s.trimmingCharacters(in: .whitespaces)
     }
 
     private func save() {
