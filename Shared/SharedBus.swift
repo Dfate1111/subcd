@@ -52,7 +52,9 @@ enum SharedBus {
             String(m.leftChakra),
             String(m.rightChakra),
             String(m.mySide),
-            m.reason.isEmpty ? "-" : m.reason
+            m.reason.isEmpty ? "-" : m.reason,
+            String(m.bufW),
+            String(m.bufH)
         ]
         post("metrics", parts.joined(separator: "|"))
     }
@@ -135,6 +137,8 @@ enum SharedBus {
             leftChakra: Int(p[1]) ?? -1,
             rightChakra: Int(p[2]) ?? -1,
             mySide: Int(p[3]) ?? -1,
-            reason: p.count >= 5 ? (p[4] == "-" ? "" : p[4]) : "")
+            reason: p.count >= 5 ? (p[4] == "-" ? "" : p[4]) : "",
+            bufW: p.count >= 6 ? (Int(p[5]) ?? 0) : 0,
+            bufH: p.count >= 7 ? (Int(p[6]) ?? 0) : 0)
     }
 }
