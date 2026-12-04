@@ -62,7 +62,8 @@ struct CDConfig: Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case cdSeconds, lockSeconds, warmupSeconds
-        case useChakra, chakraLevel, chakraCount, chakraSide, myNickname
+        case useChakra, chakraLevel, chakraSide, myNickname
+        case chakraCount = "chakraCount3"
         // 点位换过三代默认值，一律换成新 key，否则手机上存着的旧坐标会盖掉新的。
         case chakraX = "chakraX3"
         case chakraY = "chakraY3"
