@@ -270,24 +270,36 @@ final class SampleHandler: RPBroadcastSampleHandler {
         // 配置由主 App 通过 Darwin 通知下发。没有 App Group 权限时本进程
         // 的 UserDefaults 与主 App 完全隔离，轮询本地永远读不到用户在 App
         // 里拖出来的新值——只能靠通知推过来。
+        // 同一条消息也走本地 TCP：Darwin 通知在 rpd 托管的扩展进程里可能被
+        // 沙箱静默丢弃（表现为主 App 永远 NO SIG），TCP 是兜底。本端监听
+        // extListen，发往主 App 的 appListen。
+        BusRoute.peerPort = BusRoute.appListen
+        BusTCP.startServer(port: BusRoute.extListen) { [weak self] line in
+            guard let self, let (kind, payload) = SharedBus.split(line: line) else { return }
+            self.handleBus(kind, payload)
+        }
         SharedBus.listen { [weak self] kind, payload in
-            guard let self else { return }
-            switch kind {
-            case "cfg":
-                if let cfg = SharedBus.config(fromBase64: payload) {
-                    self.state.config = cfg
-                    SharedStore.cacheConfig(cfg)
-                }
-            case "hello", "wantcfg":
-                // 主 App 在等我们，让它把配置再推一遍
-                self.requestConfig()
-            default:
-                break
-            }
+            self?.handleBus(kind, payload)
         }
 
         // 告诉主 App「扩展起来了」。主 App 收到后会回推配置。
         SharedBus.post("hello")
+    }
+
+    /// Darwin 与 TCP 两条腿共用同一套消息处理。
+    private func handleBus(_ kind: String, _ payload: String) {
+        switch kind {
+        case "cfg":
+            if let cfg = SharedBus.config(fromBase64: payload) {
+                state.config = cfg
+                SharedStore.cacheConfig(cfg)
+            }
+        case "hello", "wantcfg":
+            // 主 App 在等我们，让它把配置再推一遍
+            requestConfig()
+        default:
+            break
+        }
     }
 
     /// 主动索取一次配置。扩展可能比主 App 晚启动，那时主 App 早就发过 cfg 了，
