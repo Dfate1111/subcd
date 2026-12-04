@@ -1,38 +1,49 @@
 import Foundation
 import CoreVideo
 
-/// 奥义点读数。
+/// 奥义点（"豆"）读数。
 ///
-/// 这是整条链路上唯一一个「确定性」信号：替身固定扣 1 点，奥义扣 4 点。
-/// 视觉通道再怎么调都是在猜「这团白是不是烟」，而奥义点是直接数出来的。
+/// 判据完全照搬 PC 端同类工具的做法：**每个点读一个像素的 RGB，按三条颜色区间
+/// 分成暗青 / 亮蓝 / 赤金三种状态，非暗青的个数就是点数**。不做区域统计、
+/// 不做亮度直方图——那些会被背景花纹和血条渐变带偏。
 ///
-/// 做法参考了 PC 端同类工具的思路：不去统计一大片区域的像素分布，
-/// 而是**直接读几颗点的中心颜色**。一排奥义点在血条正下方等距排列，
-/// 位置固定、颜色固定（点亮是亮蓝或赤金，空槽是暗青底），
-/// 所以每个点只要取中心一个几十像素的小方块算平均亮度就够了。
+/// 三条区间来自那套工具里实测过的值（RGB 顺序，每通道独立取区间）：
+///   暗青（空槽）  13,3,1   ~ 60,55,103
+///   亮蓝（普点）  0,120,170 ~ 225,255,255
+///   赤金（金点）  179,19,1 ~ 255,255,206
 ///
-/// 一帧只读 4 个小方块，比整屏扫描便宜两个数量级，也几乎不会被画面
-/// 里其他东西干扰——例外是「第 N 回合」横幅正好压在血条上，所以点位
-/// 定在 y=0.07 这一行（横幅中心在 0.45 附近，够不到）。
+/// ReplayKit 在 iOS 26 给的是 420f 双平面 YUV，没有 RGB 只有 Y。好在两者亮度
+/// 分得很开：暗青的 Y 上界约 60，亮蓝下界约 89，所以 YUV 路径用 Y >= 70 判亮，
+/// 判不出蓝金之分——但点数只数"亮几个"，蓝金之分对点数没有影响。
 enum ChakraScanner {
 
-    /// 采样半径的下限（像素）。太小会因为压缩噪点抖，太大又会把旁边的框读进来。
-    private static let minRadius = 2
-    private static let maxRadius = 24
+    // 三条颜色区间（RGB）。顺序是 R、G、B。
+    private static let darkMin: (Int, Int, Int) = (13, 3, 1)
+    private static let darkMax: (Int, Int, Int) = (60, 55, 103)
+    private static let blueMin: (Int, Int, Int) = (0, 120, 170)
+    private static let blueMax: (Int, Int, Int) = (225, 255, 255)
+    private static let goldMin: (Int, Int, Int) = (179, 19, 1)
+    private static let goldMax: (Int, Int, Int) = (255, 255, 206)
 
-    /// 返回读到的点数；-1 表示这一帧没读出可信值（锁内存失败、尺寸异常、功能没开）。
-    /// - Parameter side: 0 = 左侧（我方），1 = 右侧（对方）。显式传入是为了让校准
-    ///   流程能同时读两侧做对比，不依赖 config 里的当前选择。
+    /// YUV 路径的亮度门槛。暗青 Y 上界约 60，亮蓝下界约 89，取中间 70 最稳。
+    private static let yuvLevel = 70
+
+    /// 单点采样半径（像素）。参考实现是只读 1 个像素，这里取 3×3 平均，
+    /// 给缩放和压缩噪点留一点余量，同时仍然小到不会碰到相邻点。
+    private static let sampleRadius = 1
+
+    /// 返回非暗青的点数；-1 表示这一帧没读出可信值。
+    /// - Parameter side: 0 = 左侧（我方），1 = 右侧（对方）。
     static func points(_ pb: CVPixelBuffer, side: Int, config: CDConfig) -> Int {
         guard config.useChakra else { return -1 }
-        let count = max(1, min(config.chakraCount, 8))
+        let count = max(1, min(config.chakraCount, 6))
 
         guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return -1 }
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
 
         let width = CVPixelBufferGetWidth(pb)
         let height = CVPixelBufferGetHeight(pb)
-        guard width > 32, height > 32 else { return -1 }
+        guard width > 64, height > 64 else { return -1 }
 
         let fmt = CVPixelBufferGetPixelFormatType(pb)
         let isBGRA = (fmt == kCVPixelFormatType_32BGRA)
@@ -52,61 +63,87 @@ enum ChakraScanner {
         guard let raw = base else { return -1 }
         let px = raw.assumingMemoryBound(to: UInt8.self)
 
-        let fw = Double(width), fh = Double(height)
-        let firstX = (side == 1) ? config.chakraRightX : config.chakraX
-        let cy = Int(config.chakraY * fh)
-        let stepPx = config.chakraStepX * fw
-        let radius = Int((config.chakraRadius * fw).rounded())
-        let r = max(minRadius, min(maxRadius, radius))
-        let level = Int(clamping: config.chakraLevel)
+        let coords = dotCenters(side: side, count: count, config: config,
+                                width: width, height: height)
+        guard coords.count == count else { return -1 }
+
         let bpp = isBGRA ? 4 : 1
-
-        // 这一排点如果整体跑到画面外，说明点位没校准好，直接报读不出。
-        let lastX = firstX * fw + stepPx * Double(count - 1)
-        guard cy > r, cy < height - r, firstX * fw > Double(r), lastX < fw - Double(r) else { return -1 }
-
         var lit = 0
-        for i in 0..<count {
-            let cx = Int(firstX * fw + stepPx * Double(i))
-            guard cx > r, cx < width - r else { continue }
-
-            var sum = 0
-            var n = 0
-            var y = cy - r
-            while y <= cy + r {
+        for (cx, cy) in coords {
+            var rSum = 0, gSum = 0, bSum = 0, n = 0
+            for dy in -sampleRadius...sampleRadius {
+                let y = cy + dy
+                guard y >= 0, y < height else { continue }
                 let rowOff = y * bpr
-                var x = cx - r
-                while x <= cx + r {
+                for dx in -sampleRadius...sampleRadius {
+                    let x = cx + dx
+                    guard x >= 0, x < width else { continue }
                     let off = rowOff + x * bpp
-                    let luma: Int
                     if isBGRA {
-                        // BGRA：读到的顺序是 B,G,R
-                        let b = Int(px[off])
-                        let g = Int(px[off + 1])
-                        let rch = Int(px[off + 2])
-                        luma = (rch * 299 + g * 587 + b * 114) / 1000
+                        bSum += Int(px[off])
+                        gSum += Int(px[off + 1])
+                        rSum += Int(px[off + 2])
                     } else {
-                        luma = Int(px[off])
+                        let yv = Int(px[off])
+                        rSum += yv; gSum += yv; bSum += yv
                     }
-                    sum += luma
                     n += 1
-                    x += 1
                 }
-                y += 1
             }
-            if n > 0 && (sum / n) >= level { lit += 1 }
+            guard n > 0 else { continue }
+            let r = rSum / n, g = gSum / n, b = bSum / n
+
+            if isBGRA {
+                if inRange(r, g, b, goldMin, goldMax)
+                    || inRange(r, g, b, blueMin, blueMax) {
+                    lit += 1
+                }
+                // 落在暗青区间 → 空槽，不计数。
+                // 三条都不匹配的（比如血条红底、背景花纹）也不算点亮，
+                // 这比「Y >= 某个门槛」更保守，宁可少数也不要误报。
+            } else {
+                if r >= yuvLevel { lit += 1 }
+            }
         }
         return lit
     }
 
-    /// 调试用：把每颗点读到的平均亮度吐出来，方便对着实际画面定点位和门槛。
-    static func probe(_ pb: CVPixelBuffer, side: Int, config: CDConfig) -> [Int] {
+    /// 计算每个点中心的像素坐标。右侧的点是**从右往左**排的（第一颗最靠右），
+    /// 这点和 PC 端工具一致：右方第一豆 1708、第六豆 1555，横坐标递减。
+    private static func dotCenters(side: Int, count: Int, config: CDConfig,
+                                   width: Int, height: Int) -> [(Int, Int)] {
+        let fw = Double(width), fh = Double(height)
+        let cy = Int(config.chakraY * fh)
+        let step = config.chakraStepX * fw
+        let first = (side == 1) ? config.chakraRightX * fw : config.chakraX * fw
+        let dir: Double = (side == 1) ? -1 : 1
+
+        var out: [(Int, Int)] = []
+        for i in 0..<count {
+            let cx = Int((first + dir * step * Double(i)).rounded())
+            guard cx >= 0, cx < width, cy >= 0, cy < height else { return [] }
+            out.append((cx, cy))
+        }
+        return out
+    }
+
+    /// 每通道独立判区间——参考实现就是这么判的（不是欧氏距离），
+    /// 因为游戏 UI 的压缩噪点会把单一通道拉偏，逐通道区间反而更宽容。
+    private static func inRange(_ r: Int, _ g: Int, _ b: Int,
+                                _ lo: (Int, Int, Int), _ hi: (Int, Int, Int)) -> Bool {
+        return r >= lo.0 && r <= hi.0
+            && g >= lo.1 && g <= hi.1
+            && b >= lo.2 && b <= hi.2
+    }
+
+    /// 调试用：把每颗点读到的平均 RGB 吐出来，方便对着实际画面确认点位和颜色。
+    static func probe(_ pb: CVPixelBuffer, side: Int, config: CDConfig) -> [String] {
         guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return [] }
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
 
         let width = CVPixelBufferGetWidth(pb)
         let height = CVPixelBufferGetHeight(pb)
-        guard width > 32, height > 32 else { return [] }
+        guard width > 64, height > 64 else { return [] }
 
         let fmt = CVPixelBufferGetPixelFormatType(pb)
         let isBGRA = (fmt == kCVPixelFormatType_32BGRA)
@@ -126,42 +163,21 @@ enum ChakraScanner {
         guard let raw = base else { return [] }
         let px = raw.assumingMemoryBound(to: UInt8.self)
 
-        let fw = Double(width), fh = Double(height)
-        let firstX = (side == 1) ? config.chakraRightX : config.chakraX
-        let cy = Int(config.chakraY * fh)
-        let stepPx = config.chakraStepX * fw
-        let r = max(minRadius, min(maxRadius, Int((config.chakraRadius * fw).rounded())))
-        let bpp = isBGRA ? 4 : 1
-        let count = max(1, min(config.chakraCount, 8))
+        let count = max(1, min(config.chakraCount, 6))
+        let coords = dotCenters(side: side, count: count, config: config,
+                                width: width, height: height)
+        guard coords.count == count else { return [] }
 
-        var out: [Int] = []
-        for i in 0..<count {
-            let cx = Int(firstX * fw + stepPx * Double(i))
-            guard cx > r, cx < width - r, cy > r, cy < height - r else { out.append(-1); continue }
-            var sum = 0
-            var n = 0
-            var y = cy - r
-            while y <= cy + r {
-                let rowOff = y * bpr
-                var x = cx - r
-                while x <= cx + r {
-                    let off = rowOff + x * bpp
-                    let luma: Int
-                    if isBGRA {
-                        let b = Int(px[off])
-                        let g = Int(px[off + 1])
-                        let rch = Int(px[off + 2])
-                        luma = (rch * 299 + g * 587 + b * 114) / 1000
-                    } else {
-                        luma = Int(px[off])
-                    }
-                    sum += luma
-                    n += 1
-                    x += 1
-                }
-                y += 1
+        let bpp = isBGRA ? 4 : 1
+        var out: [String] = []
+        for (cx, cy) in coords {
+            let off = cy * bpr + cx * bpp
+            if isBGRA {
+                out.append("\(Int(px[off + 2])),\(Int(px[off + 1])),\(Int(px[off]))")
+            } else {
+                let yv = Int(px[off])
+                out.append("y\(yv)")
             }
-            out.append(n > 0 ? sum / n : -1)
         }
         return out
     }
