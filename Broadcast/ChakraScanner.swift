@@ -28,9 +28,9 @@ enum ChakraScanner {
     /// YUV 路径的亮度门槛。暗青 Y 上界约 60，亮蓝下界约 89，取中间 70 最稳。
     private static let yuvLevel = 70
 
-    /// 单点采样半径（像素）。参考实现是只读 1 个像素，这里取 3×3 平均，
-    /// 给缩放和压缩噪点留一点余量，同时仍然小到不会碰到相邻点。
-    private static let sampleRadius = 1
+    /// 单点采样半径（像素）。点本身宽约 22–24 像素，取 7×7 平均：
+    /// 既吃掉缩放与压缩噪点，又不会碰到底色或相邻那颗点。
+    private static let sampleRadius = 3
 
     /// 返回非暗青的点数；-1 表示这一帧没读出可信值。
     /// - Parameter side: 0 = 左侧（我方），1 = 右侧（对方）。
