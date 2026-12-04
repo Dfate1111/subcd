@@ -15,11 +15,8 @@ import Accelerate
 /// 这样连设备混音、游戏版本差异都自动匹配掉了。
 final class AudioTemplateMatcher {
 
-    struct Template: Codable {
-        var bands: Int
-        var frames: Int
-        var data: [Float]
-    }
+    /// 具体形态在 Shared/AudioTemplateData.swift，主 App 也要用。
+    typealias Template = AudioTemplateData
 
     static let bands = 16
     static let templateFrames = 15
@@ -255,29 +252,5 @@ final class AudioTemplateMatcher {
         variance /= Float(src.count)
         let inv = variance > 1e-9 ? 1 / sqrt(variance) : 0
         return src.map { ($0 - mean) * inv }
-    }
-}
-
-// MARK: - 模板持久化
-
-extension SharedStore {
-    static let templateKey = "subcd.audioTemplate"
-
-    static func loadTemplate() -> AudioTemplateMatcher.Template? {
-        guard let data = defaults.data(forKey: templateKey) else { return nil }
-        return try? JSONDecoder().decode(AudioTemplateMatcher.Template.self, from: data)
-    }
-
-    static func saveTemplate(_ t: AudioTemplateMatcher.Template) {
-        guard let data = try? JSONEncoder().encode(t) else { return }
-        defaults.set(data, forKey: templateKey)
-    }
-
-    static func hasTemplate() -> Bool {
-        defaults.data(forKey: templateKey) != nil
-    }
-
-    static func clearTemplate() {
-        defaults.removeObject(forKey: templateKey)
     }
 }
