@@ -101,11 +101,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
         // 2. 还没判出阵营就试着认昵称
         detectSideIfNeeded(pixelBuffer, cfg: cfg)
 
-        // 昵称判定优先；没判出来时退回手动设置
-        let opponentSide = sideDetected >= 0 ? (1 - sideDetected) : cfg.chakraSide
-        if sideDetected >= 0 && state.config.chakraSide != opponentSide {
-            state.config.chakraSide = opponentSide
-        }
+        // 监视哪一侧只认手动设置。昵称识别曾经自动改写它，结果认错一次就把
+        // 整场读成了自己的点数——读数看着完全正常，其实是反的，比读不出来更坏。
+        // 现在识别结果只做提示，不参与判定。
+        let opponentSide = cfg.chakraSide
         let chakra = (opponentSide == 1) ? rightPoints : leftPoints
 
         // 3. 点数差分 → 开表
